@@ -122,16 +122,16 @@ function createDeepgramTranscriptionManager({
       keepAliveTimer: null,
     };
 
-    connections.set(socketId, state);
+connection.on(LiveTranscriptionEvents.Open, () => {
+  if (state.closed) return;
 
-    connection.on(LiveTranscriptionEvents.Open, () => {
-      if (state.closed) return;
+  state.isOpen = true;
 
-      state.isOpen = true;
+  console.log("🔥 Deepgram connection OPEN");
 
-      while (state.queuedAudio.length > 0) {
-        connection.send(state.queuedAudio.shift());
-      }
+  while (state.queuedAudio.length > 0) {
+    connection.send(state.queuedAudio.shift());
+  }
 
       if (typeof connection.keepAlive === 'function') {
         state.keepAliveTimer = setInterval(() => {
@@ -143,6 +143,9 @@ function createDeepgramTranscriptionManager({
     });
 
     connection.on(LiveTranscriptionEvents.Transcript, (result) => {
+
+      console.log("🔥 Transcript event received");
+
       if (state.closed) return;
 
       const transcript = extractTranscript(result);
