@@ -144,7 +144,10 @@ connection.on(LiveTranscriptionEvents.Open, () => {
 
     connection.on(LiveTranscriptionEvents.Transcript, (result) => {
 
-      console.log("🔥 Transcript event received");
+      console.log(
+  "🔥 Deepgram transcript received:",
+  JSON.stringify(result)
+);
 
       if (state.closed) return;
 
