@@ -16,8 +16,6 @@ const DEFAULT_LIVE_OPTIONS = {
   endpointing: 1000,
 
 
-  encoding: "opus",
-  sample_rate: 48000
 };
 
 const MAX_QUEUED_CHUNKS = 25;
