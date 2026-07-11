@@ -93,6 +93,21 @@ export function useWebRTC({ localStream, roomId, isInitiator }) {
         config: { iceServers: ICE_SERVERS },
       });
 
+
+      peer._pc.oniceconnectionstatechange = () => {
+    console.log(
+        "ICE State:",
+        peer._pc.iceConnectionState
+    );
+};
+
+peer._pc.onconnectionstatechange = () => {
+    console.log(
+        "Connection State:",
+        peer._pc.connectionState
+    );
+};
+
       /**
        * 'signal' event fires when SimplePeer has SDP or ICE data to send.
        * We forward this through Socket.io to the partner.
