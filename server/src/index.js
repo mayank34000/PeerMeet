@@ -30,7 +30,7 @@
 
 require('dotenv').config();
 
-// console.log("DEEPGRAM_API_KEY =", process.env.DEEPGRAM_API_KEY);
+console.log("DEEPGRAM_API_KEY =", process.env.DEEPGRAM_API_KEY);
 
 const express = require('express');
 const http = require('http');
