@@ -14,7 +14,7 @@ const DEFAULT_LIVE_OPTIONS = {
   punctuate: true,
   interim_results: true,
   endpointing: 1000,
-  encoding: 'webm',
+  
 
 };
 

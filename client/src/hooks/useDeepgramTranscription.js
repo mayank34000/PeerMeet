@@ -73,7 +73,16 @@ export function useDeepgramTranscription({
     try {
       const recorderStream = new MediaStream([microphoneTrack]);
 
-      const recorder = new MediaRecorder(recorderStream);
+      
+
+console.log(
+  "[Transcription] MIME supported:",
+  MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
+);
+
+const recorder = new MediaRecorder(recorderStream, {
+  mimeType: "audio/webm;codecs=opus"
+});
 
       isStoppingRef.current = false;
       recorderStreamRef.current = recorderStream;
