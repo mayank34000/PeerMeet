@@ -1,0 +1,479 @@
+/**
+ * MeetingRoom.jsx
+ *
+ * The main meeting page — orchestrates media, WebRTC, UI state, and controls.
+ *
+ * Flow:
+ *  1. Parse roomId + ?init=true from URL
+ *  2. Acquire local media (useMediaDevices)
+ *  3. Emit 'create-room' (initiator) or 'join-room' (receiver) via Socket.io
+ *  4. useWebRTC manages SimplePeer lifecycle and remote stream
+ *  5. Render local + remote video, controls, waiting/error screens
+ *  6. Handle leave: destroy peer, stop tracks, navigate home
+ */
+
+import React, { useEffect, useRef, useCallback, useState } from 'react';
+import { useParams, useSearchParams, useNavigate } from 'react-router-dom';
+import Navbar from '../components/Navbar.jsx';
+import VideoPlayer from '../components/VideoPlayer.jsx';
+import Controls from '../components/Controls.jsx';
+import WaitingScreen from '../components/WaitingScreen.jsx';
+import Loader from '../components/Loader.jsx';
+import ErrorMessage from '../components/ErrorMessage.jsx';
+import { useMediaDevices } from '../hooks/useMediaDevices.js';
+import { useWebRTC, ConnectionStatus } from '../hooks/useWebRTC.js';
+import { useMeetingTimer } from '../hooks/useMeetingTimer.js';
+import { useDeepgramTranscription } from '../hooks/useDeepgramTranscription.js';
+import { useToast } from '../context/ToastContext.jsx';
+import socket from '../socket.js';
+import { MdSignalWifiOff } from 'react-icons/md';
+import { HiSignal, HiSignalSlash } from 'react-icons/hi2';
+
+// ── Connection status badge ────────────────────────────────────────────────────
+function StatusBadge({ status }) {
+  const configs = {
+    [ConnectionStatus.IDLE]: {
+      color: 'text-slate-400',
+      bg: 'bg-slate-500/20 border-slate-500/30',
+      dot: 'bg-slate-400',
+      label: 'Idle',
+    },
+    [ConnectionStatus.CONNECTING]: {
+      color: 'text-amber-300',
+      bg: 'bg-amber-500/20 border-amber-500/30',
+      dot: 'bg-amber-400 animate-pulse',
+      label: 'Connecting...',
+    },
+    [ConnectionStatus.WAITING]: {
+      color: 'text-blue-300',
+      bg: 'bg-blue-500/20 border-blue-500/30',
+      dot: 'bg-blue-400 animate-pulse',
+      label: 'Waiting for participant...',
+    },
+    [ConnectionStatus.CONNECTED]: {
+      color: 'text-emerald-300',
+      bg: 'bg-emerald-500/20 border-emerald-500/30',
+      dot: 'bg-emerald-400',
+      label: 'Connected',
+    },
+    [ConnectionStatus.DISCONNECTED]: {
+      color: 'text-red-300',
+      bg: 'bg-red-500/20 border-red-500/30',
+      dot: 'bg-red-400',
+      label: 'Disconnected',
+    },
+    [ConnectionStatus.ERROR]: {
+      color: 'text-red-300',
+      bg: 'bg-red-500/20 border-red-500/30',
+      dot: 'bg-red-400',
+      label: 'Error',
+    },
+  };
+
+  const cfg = configs[status] || configs[ConnectionStatus.IDLE];
+
+  return (
+    <div className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-full border glass text-xs font-medium ${cfg.bg} ${cfg.color}`}>
+      <span className={`w-1.5 h-1.5 rounded-full ${cfg.dot}`} />
+      {cfg.label}
+    </div>
+  );
+}
+
+function TranscriptPanel({
+  finalTranscripts,
+  interimTranscript,
+  transcriptionError,
+  isTranscribing,
+}) {
+  const hasTranscripts = finalTranscripts.length > 0 || interimTranscript;
+
+  if (!hasTranscripts && !transcriptionError && !isTranscribing) {
+    return null;
+  }
+
+  return (
+    <section className="w-full max-w-6xl mx-auto px-4 pb-3">
+      <div className="glass rounded-2xl border border-white/10 p-4">
+        <div className="flex items-center justify-between gap-3 mb-3">
+          <h2 className="text-sm font-semibold text-white/90">Live transcript</h2>
+          <span
+            className={`
+              text-[11px] px-2 py-1 rounded-full border
+              ${isTranscribing
+                ? 'text-emerald-300 border-emerald-500/30 bg-emerald-500/10'
+                : 'text-slate-400 border-white/10 bg-white/5'
+              }
+            `}
+          >
+            {isTranscribing ? 'Listening' : 'Paused'}
+          </span>
+        </div>
+
+        {transcriptionError && (
+          <p className="text-xs text-red-300 bg-red-500/10 border border-red-500/20 rounded-lg px-3 py-2 mb-3">
+            {transcriptionError}
+          </p>
+        )}
+
+        <div className="max-h-36 overflow-y-auto space-y-2 pr-1">
+          {finalTranscripts.map((item) => (
+            <p key={`${item.speakerId}-${item.timestamp}`} className="text-sm text-slate-200">
+              <span className="font-semibold text-violet-300">
+                {item.speakerId === socket.id ? 'You' : 'Participant'}:
+              </span>{' '}
+              {item.text}
+            </p>
+          ))}
+
+          {interimTranscript && (
+            <p className="text-sm text-slate-400 italic">
+              <span className="font-semibold text-violet-300 not-italic">You:</span>{' '}
+              {interimTranscript}
+            </p>
+          )}
+        </div>
+      </div>
+    </section>
+  );
+}
+
+function MeetingRoom() {
+  const { roomId } = useParams();
+  const [searchParams] = useSearchParams();
+  const navigate = useNavigate();
+  const { addToast } = useToast();
+
+  // Determine if this user is the meeting creator (initiator)
+  const isInitiator = searchParams.get('init') === 'true';
+
+  // Track whether we've already registered with the server
+  const hasJoinedRef = useRef(false);
+
+  // Room rejection states
+  const [roomError, setRoomError] = useState(null); // 'full' | 'not-found'
+  const [remoteJoined, setRemoteJoined] = useState(false);
+  const [canTranscribe, setCanTranscribe] = useState(false);
+
+  // ── Media Devices ──────────────────────────────────────────────────────────
+  const {
+    stream: localStream,
+    isLoading: mediaLoading,
+    error: mediaError,
+    isAudioEnabled,
+    isVideoEnabled,
+    isScreenSharing,
+    toggleAudio,
+    toggleVideo,
+    startScreenShare,
+    stopScreenShare,
+    stopStream,
+    retry: retryMedia,
+  } = useMediaDevices();
+
+  // ── WebRTC ─────────────────────────────────────────────────────────────────
+  const {
+    remoteStream,
+    connectionStatus,
+    peerError,
+    replaceVideoTrack,
+    destroyPeer,
+  } = useWebRTC({ localStream, roomId, isInitiator });
+
+  // ── Meeting Timer (starts when connected) ──────────────────────────────────
+  const isConnected = connectionStatus === ConnectionStatus.CONNECTED;
+  const { formatted: timerFormatted } = useMeetingTimer(isConnected);
+
+  // ── Live Transcription ─────────────────────────────────────────
+  const {
+    interimTranscript,
+    finalTranscripts,
+    transcriptionError,
+    isTranscribing,
+  } = useDeepgramTranscription({
+    localStream,
+    roomId,
+    isAudioEnabled,
+    isEnabled: Boolean(localStream && canTranscribe && !roomError),
+  });
+
+  // ── Register with signaling server once local stream is ready ─────────────
+  useEffect(() => {
+    if (!localStream || hasJoinedRef.current) return;
+
+    hasJoinedRef.current = true;
+
+    if (isInitiator) {
+      console.log('[MeetingRoom] Emitting create-room:', roomId);
+      socket.emit('create-room', roomId);
+    } else {
+      console.log('[MeetingRoom] Emitting join-room:', roomId);
+      socket.emit('join-room', roomId);
+    }
+  }, [localStream, roomId, isInitiator]);
+
+  // ── Socket event listeners for room state ─────────────────────────────────
+  useEffect(() => {
+    const handleRoomCreated = ({ roomId: id }) => {
+      console.log('[MeetingRoom] Room created:', id);
+      setCanTranscribe(true);
+    };
+
+    const handleReady = () => {
+      setCanTranscribe(true);
+    };
+
+    const handleUserJoined = () => {
+      setRemoteJoined(true);
+      addToast('A participant has joined the meeting!', 'success');
+    };
+
+    const handleUserLeft = () => {
+      setRemoteJoined(false);
+      addToast('Participant has left the meeting.', 'warning', 5000);
+    };
+
+    const handleRoomFull = () => {
+      setRoomError('full');
+      setCanTranscribe(false);
+      addToast('This room is full (max 2 participants).', 'error', 0);
+    };
+
+    const handleRoomNotFound = () => {
+      setRoomError('not-found');
+      setCanTranscribe(false);
+      addToast('Meeting room not found.', 'error', 0);
+    };
+
+    socket.on('room-created', handleRoomCreated);
+    socket.on('ready', handleReady);
+    socket.on('user-joined', handleUserJoined);
+    socket.on('user-left', handleUserLeft);
+    socket.on('room-full', handleRoomFull);
+    socket.on('room-not-found', handleRoomNotFound);
+
+    return () => {
+      socket.off('room-created', handleRoomCreated);
+      socket.off('ready', handleReady);
+      socket.off('user-joined', handleUserJoined);
+      socket.off('user-left', handleUserLeft);
+      socket.off('room-full', handleRoomFull);
+      socket.off('room-not-found', handleRoomNotFound);
+    };
+  }, [addToast]);
+
+  // ── Notify when connected ──────────────────────────────────────────────────
+  useEffect(() => {
+    if (connectionStatus === ConnectionStatus.CONNECTED) {
+      addToast('Connected! Enjoy your meeting.', 'success');
+    }
+  }, [connectionStatus, addToast]);
+
+  // ── Screen Share toggle ────────────────────────────────────────────────────
+  const handleToggleScreenShare = useCallback(async () => {
+    if (!isScreenSharing) {
+      const oldStream = localStream;
+      const screenStream = await startScreenShare();
+
+      if (screenStream && oldStream) {
+        // Replace the video track in the peer connection (no renegotiation needed)
+        replaceVideoTrack(oldStream, screenStream);
+        addToast('Screen sharing started', 'info');
+      }
+    } else {
+      const oldStream = localStream;
+      const cameraStream = stopScreenShare();
+
+      if (cameraStream && oldStream) {
+        replaceVideoTrack(oldStream, cameraStream);
+        addToast('Screen sharing stopped', 'info');
+      }
+    }
+  }, [
+    isScreenSharing,
+    localStream,
+    startScreenShare,
+    stopScreenShare,
+    replaceVideoTrack,
+    addToast,
+  ]);
+
+  // ── Leave meeting ──────────────────────────────────────────────────────────
+  const handleLeave = useCallback(() => {
+    // 1. Destroy the WebRTC peer connection
+    destroyPeer();
+    // 2. Stop all local media tracks
+    stopStream();
+    // 3. Disconnect socket (triggers server-side cleanup + user-left for partner)
+    socket.disconnect();
+    // 4. Navigate home
+    navigate('/');
+  }, [destroyPeer, stopStream, navigate]);
+
+  // Reconnect socket on next visit (in case we disconnected)
+  useEffect(() => {
+    if (!socket.connected) {
+      socket.connect();
+    }
+    return () => {
+      // Don't disconnect on unmount if still on route;
+      // handleLeave does explicit disconnect
+    };
+  }, []);
+
+  // ── Render ─────────────────────────────────────────────────────────────────
+
+  // Fatal room error
+  if (roomError) {
+    const msg =
+      roomError === 'full'
+        ? 'This room is full. A maximum of 2 participants are allowed per meeting.'
+        : 'Meeting room not found. The ID may be incorrect or the room may have expired.';
+
+    return (
+      <div className="min-h-screen flex flex-col">
+        <Navbar />
+        <div className="flex-1 flex items-center justify-center pt-16 px-4">
+          <div className="glass-strong rounded-3xl p-8 md:p-12 max-w-md w-full">
+            <ErrorMessage
+              message={msg}
+              type={roomError === 'full' ? 'warning' : 'error'}
+            />
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // Media permission / device error
+  if (mediaError && !localStream) {
+    return (
+      <div className="min-h-screen flex flex-col">
+        <Navbar />
+        <div className="flex-1 flex items-center justify-center pt-16 px-4">
+          <div className="glass-strong rounded-3xl p-8 md:p-12 max-w-md w-full">
+            <ErrorMessage
+              message={mediaError}
+              type="error"
+              onRetry={retryMedia}
+            />
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="min-h-screen flex flex-col bg-dark-900">
+      <Navbar showTimer timerFormatted={timerFormatted} />
+
+      {/* ── Main content area ──────────────────────────────────────────────── */}
+      <main className="flex-1 flex flex-col pt-16">
+        {/* ── Status bar ────────────────────────────────────────────────── */}
+        <div className="flex items-center justify-center gap-3 py-3 px-4">
+          <StatusBadge status={connectionStatus} />
+          {peerError && (
+            <span className="text-xs text-red-400 glass px-2 py-1 rounded-lg">
+              {peerError}
+            </span>
+          )}
+        </div>
+
+        {/* ── Video grid ────────────────────────────────────────────────── */}
+        <div className="flex-1 flex items-center justify-center px-4 pb-2">
+          {mediaLoading ? (
+            // Loading spinner while acquiring media
+            <div className="glass-strong rounded-3xl p-12">
+              <Loader />
+            </div>
+          ) : (
+            <div
+              className={`
+                w-full max-w-6xl
+                ${remoteStream
+                  ? 'grid grid-cols-1 md:grid-cols-2 gap-4'
+                  : 'flex items-center justify-center'
+                }
+              `}
+            >
+              {/* ── Remote video ──────────────────────────────────────── */}
+              {remoteStream ? (
+                <div className="relative w-full">
+                  <VideoPlayer
+                    stream={remoteStream}
+                    muted={false}
+                    label="Participant"
+                    isAudioEnabled={true}
+                    isVideoEnabled={true}
+                    isLocal={false}
+                    animate={true}
+                    className="w-full"
+                  />
+                </div>
+              ) : null}
+
+              {/* ── Local video ───────────────────────────────────────── */}
+              <div
+                className={`
+                  relative
+                  ${!remoteStream ? 'w-full max-w-2xl' : 'w-full'}
+                `}
+              >
+                <VideoPlayer
+                  stream={localStream}
+                  muted={true}
+                  label="You"
+                  isAudioEnabled={isAudioEnabled}
+                  isVideoEnabled={isVideoEnabled}
+                  isLocal={true}
+                  isScreenShare={isScreenSharing}
+                  className="w-full"
+                />
+
+                {/* Waiting overlay — shown until partner joins */}
+                {!remoteStream && connectionStatus === ConnectionStatus.WAITING && (
+                  <WaitingScreen roomId={roomId} />
+                )}
+
+                {/* Disconnected overlay */}
+                {connectionStatus === ConnectionStatus.DISCONNECTED && remoteJoined && (
+                  <div className="absolute inset-0 flex items-center justify-center glass-dark rounded-2xl">
+                    <div className="text-center p-6">
+                      <HiSignalSlash className="text-5xl text-red-400 mx-auto mb-3" />
+                      <p className="text-white font-semibold">Participant disconnected</p>
+                      <p className="text-slate-400 text-sm mt-1">They may rejoin using the same link</p>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* ── Controls bar ──────────────────────────────────────────────── */}
+        <TranscriptPanel
+          finalTranscripts={finalTranscripts}
+          interimTranscript={interimTranscript}
+          transcriptionError={transcriptionError}
+          isTranscribing={isTranscribing}
+        />
+
+        {!mediaLoading && (
+          <div className="sticky bottom-0 glass-dark border-t border-white/5 px-4">
+            <Controls
+              isAudioEnabled={isAudioEnabled}
+              isVideoEnabled={isVideoEnabled}
+              isScreenSharing={isScreenSharing}
+              onToggleAudio={toggleAudio}
+              onToggleVideo={toggleVideo}
+              onToggleScreenShare={handleToggleScreenShare}
+              onLeave={handleLeave}
+            />
+          </div>
+        )}
+      </main>
+    </div>
+  );
+}
+
+export default MeetingRoom;

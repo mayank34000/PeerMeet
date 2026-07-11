@@ -1,0 +1,221 @@
+/**
+ * useMediaDevices.js
+ *
+ * Custom hook to manage local camera/microphone access.
+ *
+ * Uses: navigator.mediaDevices.getUserMedia()
+ *
+ * Features:
+ *   - Request camera + mic with sensible video constraints
+ *   - Toggle audio (mute/unmute) without stopping the stream
+ *   - Toggle video (camera on/off) without restarting the stream
+ *   - Replace video track for screen sharing
+ *   - Graceful error handling for permission denial and device unavailability
+ *   - Clean stream teardown on unmount
+ */
+
+import { useState, useEffect, useCallback, useRef } from 'react';
+
+/**
+ * Translate MediaDevices error names to user-friendly messages.
+ */
+function getFriendlyError(err) {
+  switch (err.name) {
+    case 'NotAllowedError':
+    case 'PermissionDeniedError':
+      return 'Camera/microphone permission was denied. Please allow access in your browser settings and refresh.';
+    case 'NotFoundError':
+    case 'DevicesNotFoundError':
+      return 'No camera or microphone was found. Please connect a device and try again.';
+    case 'NotReadableError':
+    case 'TrackStartError':
+      return 'Your camera or microphone is already in use by another application.';
+    case 'OverconstrainedError':
+      return 'Your camera does not support the requested video quality. Trying with default settings.';
+    case 'SecurityError':
+      return 'Media access is blocked due to security settings (HTTPS required in production).';
+    default:
+      return `Media error: ${err.message || err.name}`;
+  }
+}
+
+export function useMediaDevices() {
+  const [stream, setStream] = useState(null);
+  const [isLoading, setIsLoading] = useState(true);
+  const [error, setError] = useState(null);
+  const [isAudioEnabled, setIsAudioEnabled] = useState(true);
+  const [isVideoEnabled, setIsVideoEnabled] = useState(true);
+  const [isScreenSharing, setIsScreenSharing] = useState(false);
+
+  // Keep a ref to the original camera stream so we can switch back from screen share
+  const cameraStreamRef = useRef(null);
+  const streamRef = useRef(null);
+
+  // ─── Acquire media ─────────────────────────────────────────────────────────
+  const initializeMedia = useCallback(async () => {
+    setIsLoading(true);
+    setError(null);
+
+    try {
+      const constraints = {
+        video: {
+          width: { ideal: 1280 },
+          height: { ideal: 720 },
+          facingMode: 'user',
+        },
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          sampleRate: 48000,
+        },
+      };
+
+      let mediaStream;
+      try {
+        mediaStream = await navigator.mediaDevices.getUserMedia(constraints);
+      } catch (constraintErr) {
+        // Fallback to basic constraints if ideal constraints fail
+        if (constraintErr.name === 'OverconstrainedError') {
+          mediaStream = await navigator.mediaDevices.getUserMedia({
+            video: true,
+            audio: true,
+          });
+        } else {
+          throw constraintErr;
+        }
+      }
+
+      streamRef.current = mediaStream;
+      cameraStreamRef.current = mediaStream;
+      setStream(mediaStream);
+      setIsAudioEnabled(true);
+      setIsVideoEnabled(true);
+    } catch (err) {
+      console.error('[Media] Error acquiring media:', err);
+      setError(getFriendlyError(err));
+    } finally {
+      setIsLoading(false);
+    }
+  }, []);
+
+  // Initialize on mount
+  useEffect(() => {
+    initializeMedia();
+
+    return () => {
+      // Cleanup: stop all tracks when component unmounts
+      if (streamRef.current) {
+        streamRef.current.getTracks().forEach((track) => track.stop());
+      }
+      if (
+        cameraStreamRef.current &&
+        cameraStreamRef.current !== streamRef.current
+      ) {
+        cameraStreamRef.current.getTracks().forEach((track) => track.stop());
+      }
+    };
+  }, [initializeMedia]);
+
+  // ─── Toggle Audio (mute/unmute) ────────────────────────────────────────────
+  const toggleAudio = useCallback(() => {
+    if (!streamRef.current) return;
+
+    const audioTracks = streamRef.current.getAudioTracks();
+    audioTracks.forEach((track) => {
+      track.enabled = !track.enabled;
+    });
+    setIsAudioEnabled((prev) => !prev);
+  }, []);
+
+  // ─── Toggle Video (camera on/off) ──────────────────────────────────────────
+  const toggleVideo = useCallback(() => {
+    if (!streamRef.current) return;
+
+    const videoTracks = streamRef.current.getVideoTracks();
+    videoTracks.forEach((track) => {
+      track.enabled = !track.enabled;
+    });
+    setIsVideoEnabled((prev) => !prev);
+  }, []);
+
+  // ─── Screen Sharing ────────────────────────────────────────────────────────
+  /**
+   * Start screen sharing.
+   * Returns the new screen stream so useWebRTC can call peer.replaceTrack().
+   */
+  const startScreenShare = useCallback(async () => {
+    try {
+      const displayStream = await navigator.mediaDevices.getDisplayMedia({
+        video: { cursor: 'always' },
+        audio: false,
+      });
+
+      // When user stops sharing via browser UI
+      displayStream.getVideoTracks()[0].addEventListener('ended', () => {
+        stopScreenShare();
+      });
+
+      setStream(displayStream);
+      streamRef.current = displayStream;
+      setIsScreenSharing(true);
+
+      return displayStream;
+    } catch (err) {
+      // User cancelled or permission denied — not a fatal error
+      if (err.name !== 'AbortError' && err.name !== 'NotAllowedError') {
+        console.error('[Media] Screen share error:', err);
+      }
+      return null;
+    }
+  }, []);
+
+  /**
+   * Stop screen sharing and revert to camera.
+   * Returns the camera stream so useWebRTC can restore it.
+   */
+  const stopScreenShare = useCallback(() => {
+    // Stop screen tracks
+    if (streamRef.current) {
+      streamRef.current.getVideoTracks().forEach((track) => track.stop());
+    }
+
+    // Revert to camera stream
+    const cameraStream = cameraStreamRef.current;
+    setStream(cameraStream);
+    streamRef.current = cameraStream;
+    setIsScreenSharing(false);
+
+    return cameraStream;
+  }, []);
+
+  // ─── Stop all media (called on leave) ──────────────────────────────────────
+  const stopStream = useCallback(() => {
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((track) => track.stop());
+    }
+    if (
+      cameraStreamRef.current &&
+      cameraStreamRef.current !== streamRef.current
+    ) {
+      cameraStreamRef.current.getTracks().forEach((track) => track.stop());
+    }
+    setStream(null);
+    streamRef.current = null;
+    cameraStreamRef.current = null;
+  }, []);
+
+  return {
+    stream,
+    isLoading,
+    error,
+    isAudioEnabled,
+    isVideoEnabled,
+    isScreenSharing,
+    toggleAudio,
+    toggleVideo,
+    startScreenShare,
+    stopScreenShare,
+    stopStream,
+    retry: initializeMedia,
+  };
+}
