@@ -72,6 +72,7 @@ export function useDeepgramTranscription({
 
     try {
       const mimeType = getSupportedMimeType();
+      console.log("[Transcription] Selected MIME type:", mimeType);
       const recorderStream = new MediaStream([microphoneTrack]);
       const recorder = new MediaRecorder(
         recorderStream,
