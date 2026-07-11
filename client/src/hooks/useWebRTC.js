@@ -145,11 +145,24 @@ peer._pc.onconnectionstatechange = () => {
        * From this point, audio/video flows directly P2P via WebRTC Data channels/SRTP.
        * Socket.io is no longer involved in media transport.
        */
-      peer.on('stream', (remoteMediaStream) => {
-        console.log('[WebRTC] Remote stream received — P2P connection established!');
-        setRemoteStream(remoteMediaStream);
-        setConnectionStatus(ConnectionStatus.CONNECTED);
-      });
+peer.on('stream', (remoteMediaStream) => {
+  console.log('[WebRTC] Remote stream received');
+
+  console.log("VIDEO TRACKS:", remoteMediaStream.getVideoTracks());
+  console.log("AUDIO TRACKS:", remoteMediaStream.getAudioTracks());
+
+  remoteMediaStream.getTracks().forEach((track) => {
+    console.log({
+      kind: track.kind,
+      enabled: track.enabled,
+      muted: track.muted,
+      readyState: track.readyState,
+    });
+  });
+
+  setRemoteStream(remoteMediaStream);
+  setConnectionStatus(ConnectionStatus.CONNECTED);
+});
 
       peer.on('connect', () => {
         console.log('[WebRTC] Peer data channel connected');
