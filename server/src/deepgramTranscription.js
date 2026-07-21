@@ -120,12 +120,12 @@ function createDeepgramTranscriptionManager({
       keepAliveTimer: null,
     };
 
+    connections.set(socketId, state);
+
 connection.on(LiveTranscriptionEvents.Open, () => {
   if (state.closed) return;
 
   state.isOpen = true;
-
-  console.log("🔥 Deepgram connection OPEN");
 
   while (state.queuedAudio.length > 0) {
     connection.send(state.queuedAudio.shift());
@@ -141,12 +141,6 @@ connection.on(LiveTranscriptionEvents.Open, () => {
     });
 
     connection.on(LiveTranscriptionEvents.Transcript, (result) => {
-
-      console.log(
-  "🔥 Deepgram transcript received:",
-  JSON.stringify(result)
-);
-
       if (state.closed) return;
 
       const transcript = extractTranscript(result);

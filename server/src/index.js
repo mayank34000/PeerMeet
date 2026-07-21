@@ -30,8 +30,6 @@
 
 require('dotenv').config();
 
-console.log("DEEPGRAM_API_KEY =", process.env.DEEPGRAM_API_KEY);
-
 const express = require('express');
 const http = require('http');
 const { Server } = require('socket.io');
@@ -195,14 +193,9 @@ io.on('connection', (socket) => {
    * Forward only this socket's own microphone chunks to its own Deepgram stream.
    * Audio chunks are never broadcast to other participants.
    */
-socket.on('transcription:audio', (audioChunk) => {
-  console.log(
-    "[TRANSCRIPTION] Audio chunk received:",
-    audioChunk?.size || audioChunk?.length || "unknown"
-  );
-
-  transcriptionManager.sendAudio(socket.id, audioChunk);
-});
+  socket.on('transcription:audio', (audioChunk) => {
+    transcriptionManager.sendAudio(socket.id, audioChunk);
+  });
 
   /**
    * TRANSCRIPTION:STOP

@@ -73,16 +73,14 @@ export function useDeepgramTranscription({
     try {
       const recorderStream = new MediaStream([microphoneTrack]);
 
-      
+      const mimeType = getSupportedMimeType();
 
-console.log(
-  "[Transcription] MIME supported:",
-  MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
-);
+      if (!mimeType) {
+        setTranscriptionError('Live transcription is not supported in this browser.');
+        return;
+      }
 
-const recorder = new MediaRecorder(recorderStream, {
-  mimeType: "audio/webm;codecs=opus"
-});
+      const recorder = new MediaRecorder(recorderStream, { mimeType });
 
       isStoppingRef.current = false;
       recorderStreamRef.current = recorderStream;
