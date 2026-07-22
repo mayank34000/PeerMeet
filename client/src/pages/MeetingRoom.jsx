@@ -24,7 +24,13 @@ import { useMediaDevices } from '../hooks/useMediaDevices.js';
 import { useWebRTC, ConnectionStatus } from '../hooks/useWebRTC.js';
 import { useMeetingTimer } from '../hooks/useMeetingTimer.js';
 import { useDeepgramTranscription } from '../hooks/useDeepgramTranscription.js';
+import { useInterviewAssistant } from '../hooks/useInterviewAssistant.js';
 import { useToast } from '../context/ToastContext.jsx';
+import DisclosureBanner from '../components/DisclosureBanner.jsx';
+import InterviewSetup from '../components/InterviewSetup.jsx';
+import AssistantPanel from '../components/AssistantPanel.jsx';
+import InterviewCountdown from '../components/InterviewCountdown.jsx';
+import InterviewReport from '../components/InterviewReport.jsx';
 import socket from '../socket.js';
 import { MdSignalWifiOff } from 'react-icons/md';
 import { HiSignal, HiSignalSlash } from 'react-icons/hi2';
@@ -197,6 +203,46 @@ function MeetingRoom() {
     isEnabled: Boolean(localStream && canTranscribe && !roomError),
   });
 
+  // ── AI Interview Assistant (disclosed) ─────────────────────────────────────
+  const {
+    role,
+    config: interviewConfig,
+    phase,
+    aiAssisted,
+    isInterviewer,
+    recommendation,
+    evaluation,
+    tracking,
+    deadline,
+    ended,
+    endedReason,
+    turnReport,
+    configure,
+    start: startInterview,
+    switchRoles,
+    endInterview,
+    dismissTurnReport,
+  } = useInterviewAssistant({ roomId });
+
+  // Show the setup modal to the creator once the partner has joined.
+  const [showSetup, setShowSetup] = useState(false);
+  const [setupDismissed, setSetupDismissed] = useState(false);
+
+  const handleSubmitSetup = useCallback(
+    (cfg) => {
+      configure(cfg);
+      startInterview();
+      setShowSetup(false);
+      addToast('AI-assisted interview started', 'success');
+    },
+    [configure, startInterview, addToast]
+  );
+
+  const handleSkipSetup = useCallback(() => {
+    setShowSetup(false);
+    setSetupDismissed(true);
+  }, []);
+
   // ── Register with signaling server once local stream is ready ─────────────
   useEffect(() => {
     if (!localStream || hasJoinedRef.current) return;
@@ -226,6 +272,11 @@ function MeetingRoom() {
     const handleUserJoined = () => {
       setRemoteJoined(true);
       addToast('A participant has joined the meeting!', 'success');
+      // Only the creator (initiator) sees the interview setup modal, and only
+      // if they haven't already dismissed or completed it.
+      if (isInitiator && !setupDismissed) {
+        setShowSetup(true);
+      }
     };
 
     const handleUserLeft = () => {
@@ -260,7 +311,7 @@ function MeetingRoom() {
       socket.off('room-full', handleRoomFull);
       socket.off('room-not-found', handleRoomNotFound);
     };
-  }, [addToast]);
+  }, [addToast, isInitiator, setupDismissed]);
 
   // ── Notify when connected ──────────────────────────────────────────────────
   useEffect(() => {
@@ -268,6 +319,16 @@ function MeetingRoom() {
       addToast('Connected! Enjoy your meeting.', 'success');
     }
   }, [connectionStatus, addToast]);
+
+  // ── Notify when the interview ends (manual or time-expiry) ────────────────
+  useEffect(() => {
+    if (!ended) return;
+    if (endedReason === 'time-expired') {
+      addToast('Time is up — the interview has ended. Generating report…', 'info', 5000);
+    } else {
+      addToast('The interview has ended.', 'info');
+    }
+  }, [ended, endedReason, addToast]);
 
   // ── Screen Share toggle ────────────────────────────────────────────────────
   const handleToggleScreenShare = useCallback(async () => {
@@ -379,8 +440,18 @@ function MeetingRoom() {
           )}
         </div>
 
-        {/* ── Video grid ────────────────────────────────────────────────── */}
-        <div className="flex-1 flex items-center justify-center px-4 pb-2">
+        {/* ── AI disclosure banner (both participants) ───────────────────── */}
+        {aiAssisted && <DisclosureBanner role={role} phase={phase} />}
+
+        {/* ── Interview countdown (both participants) ────────────────────── */}
+        {deadline && !ended && (
+          <div className="flex justify-center pt-2">
+            <InterviewCountdown deadline={deadline} />
+          </div>
+        )}
+
+        {/* ── Video grid (+ interviewer assistant panel) ─────────────────── */}
+        <div className="flex-1 flex flex-col lg:flex-row items-center lg:items-start justify-center gap-4 px-4 pb-2">
           {mediaLoading ? (
             // Loading spinner while acquiring media
             <div className="glass-strong rounded-3xl p-12">
@@ -448,6 +519,18 @@ function MeetingRoom() {
               </div>
             </div>
           )}
+
+          {/* Interviewer-only AI panel — never mounted for candidates */}
+          {!mediaLoading && isInterviewer && (
+            <AssistantPanel
+              recommendation={recommendation}
+              evaluation={evaluation}
+              tracking={tracking}
+              config={interviewConfig}
+              onSwitchRoles={switchRoles}
+              onEndInterview={endInterview}
+            />
+          )}
         </div>
 
         {/* ── Controls bar ──────────────────────────────────────────────── */}
@@ -472,6 +555,20 @@ function MeetingRoom() {
           </div>
         )}
       </main>
+
+      {/* ── Interview setup modal (creator only) ─────────────────────────── */}
+      {showSetup && (
+        <InterviewSetup onSubmit={handleSubmitSetup} onSkip={handleSkipSetup} />
+      )}
+
+      {/* ── Turn report modal (shown to whoever was just interviewed) ────── */}
+      {turnReport && (
+        <InterviewReport
+          report={turnReport}
+          isFinal={Boolean(turnReport.__final)}
+          onClose={dismissTurnReport}
+        />
+      )}
     </div>
   );
 }

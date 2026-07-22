@@ -39,10 +39,19 @@ const {
   joinRoom,
   leaveRoom,
   roomExists,
+  getInterview,
+  configureInterview,
+  startInterview,
+  switchInterviewRoles,
+  appendTranscriptLine,
+  mergeTracking,
+  getTrackingSnapshot,
+  getRoomIdForSocket,
 } = require('./roomManager');
 const {
   createDeepgramTranscriptionManager,
 } = require('./deepgramTranscription');
+const { createInterviewAssistant } = require('./interviewAssistant');
 
 const app = express();
 const server = http.createServer(app);
@@ -72,13 +81,178 @@ const io = new Server(server, {
   },
 });
 
+// ── AI Interview Assistant (Claude) ────────────────────────────────────────────
+const interviewAssistant = createInterviewAssistant({
+  apiKey: process.env.ANTHROPIC_API_KEY,
+});
+
+// Debounce timers per room so we analyze meaningful chunks, not every word.
+const analysisTimers = new Map();
+// Track how much of each room's transcript we've already analyzed, so we skip
+// redundant AI calls when nothing new (or nothing from the candidate) arrived.
+const analysisWatermark = new Map(); // roomId -> { lineCount, candidateChars }
+const ANALYSIS_DEBOUNCE_MS = 4000;
+const MIN_NEW_CANDIDATE_CHARS = 40; // don't call AI on trivial fragments
+
+/**
+ * Decide whether a room has enough NEW candidate speech to justify an AI call.
+ * Returns the current measurement so the caller can update the watermark.
+ */
+function shouldAnalyze(interview, roomId) {
+  const candidateId = interview.roles.candidateId;
+  const buffer = interview.transcriptBuffer;
+
+  const candidateChars = buffer
+    .filter((l) => l.speakerId === candidateId)
+    .reduce((sum, l) => sum + (l.text?.length || 0), 0);
+
+  const prev = analysisWatermark.get(roomId) || { lineCount: 0, candidateChars: 0 };
+  const newCandidateChars = candidateChars - prev.candidateChars;
+  const hasNewLines = buffer.length > prev.lineCount;
+
+  const measurement = { lineCount: buffer.length, candidateChars };
+
+  // Require both: some new lines AND meaningful new candidate speech.
+  const worth = hasNewLines && newCandidateChars >= MIN_NEW_CANDIDATE_CHARS;
+  return { worth, measurement };
+}
+
+/**
+ * Run AI analysis for a room and push results ONLY to the active interviewer.
+ * SECURITY: the candidate socket is never a target of these emits.
+ */
+async function runAssistantAnalysis(roomId) {
+  const interview = getInterview(roomId);
+  if (!interview || !interview.started || interview.ended) return;
+  if (!interviewAssistant.isConfigured()) return;
+
+  const interviewerId = interview.roles.interviewerId;
+  if (!interviewerId) return;
+
+  const { worth, measurement } = shouldAnalyze(interview, roomId);
+  if (!worth) return;
+
+  // Commit the watermark up front so overlapping timers don't double-call on
+  // the same content.
+  analysisWatermark.set(roomId, measurement);
+
+  // Generate the next question + evaluate current answers in parallel.
+  const [recommendation, evaluation] = await Promise.all([
+    interviewAssistant.generateQuestion({
+      config: interview.config,
+      transcriptBuffer: interview.transcriptBuffer,
+      askedQuestions: interview.askedQuestions,
+      interviewerId,
+    }),
+    interviewAssistant.evaluateAnswer({
+      config: interview.config,
+      transcriptBuffer: interview.transcriptBuffer,
+      interviewerId,
+    }),
+  ]);
+
+  if (recommendation?.question) {
+    interview.askedQuestions.push(recommendation.question);
+    mergeTracking(roomId, recommendation);
+  }
+  if (evaluation) {
+    interview.evaluation = evaluation;
+  }
+
+  // Emit to the interviewer socket only — never to the room or candidate.
+  io.to(interviewerId).emit('interview:assistant-update', {
+    phase: interview.phase,
+    recommendation: recommendation || null,
+    evaluation: evaluation || null,
+    tracking: getTrackingSnapshot(roomId),
+  });
+}
+
+function scheduleAssistantAnalysis(roomId) {
+  if (analysisTimers.has(roomId)) {
+    clearTimeout(analysisTimers.get(roomId));
+  }
+  const timer = setTimeout(() => {
+    analysisTimers.delete(roomId);
+    runAssistantAnalysis(roomId).catch((err) =>
+      console.error(`[Assistant] analysis failed: ${err.message}`)
+    );
+  }, ANALYSIS_DEBOUNCE_MS);
+  analysisTimers.set(roomId, timer);
+}
+
+// Duration-enforcement timers per room (auto-end when time expires).
+const durationTimers = new Map();
+
+/**
+ * End the interview for a room: generate the current candidate's report,
+ * mark ended, and notify participants. Shared by the manual `interview:end`
+ * handler and the automatic duration-expiry timer so behavior is identical.
+ *
+ * @param {string} roomId
+ * @param {{ reason?: string }} [opts]
+ */
+async function endInterviewForRoom(roomId, opts = {}) {
+  const interview = getInterview(roomId);
+  if (!interview || interview.ended) return;
+
+  // Clear any pending duration/analysis timers for this room.
+  if (durationTimers.has(roomId)) {
+    clearTimeout(durationTimers.get(roomId));
+    durationTimers.delete(roomId);
+  }
+  if (analysisTimers.has(roomId)) {
+    clearTimeout(analysisTimers.get(roomId));
+    analysisTimers.delete(roomId);
+  }
+
+  const candidateId = interview.roles.candidateId;
+  const interviewerId = interview.roles.interviewerId;
+
+  let report = null;
+  if (interviewAssistant.isConfigured()) {
+    report = await interviewAssistant.generateReport({
+      config: interview.config,
+      transcriptBuffer: interview.transcriptBuffer,
+      interviewerId,
+    });
+  }
+
+  interview.ended = true;
+
+  if (candidateId && report) {
+    io.to(candidateId).emit('interview:turn-report', {
+      phase: interview.phase,
+      report,
+      final: true,
+    });
+  }
+
+  io.to(roomId).emit('interview:ended', {
+    phase: interview.phase,
+    reason: opts.reason || 'manual',
+  });
+}
+
 const transcriptionManager = createDeepgramTranscriptionManager({
   apiKey: process.env.DEEPGRAM_API_KEY,
   onInterimTranscript: (payload) => {
     io.to(payload.speakerId).emit('transcription:interim', payload);
   },
   onFinalTranscript: (payload) => {
+    // Existing behavior: broadcast the shared transcript to the whole room.
     io.to(payload.roomId).emit('transcription:final', payload);
+
+    // Additive: buffer the line into interview state and schedule AI analysis.
+    const interview = getInterview(payload.roomId);
+    if (interview && interview.started && !interview.ended) {
+      appendTranscriptLine(payload.roomId, {
+        speakerId: payload.speakerId,
+        text: payload.text,
+        timestamp: payload.timestamp,
+      });
+      scheduleAssistantAnalysis(payload.roomId);
+    }
   },
   onError: (socketId, message) => {
     io.to(socketId).emit('transcription:error', { message });
@@ -206,6 +380,181 @@ io.on('connection', (socket) => {
     socket.emit('transcription:stopped');
   });
 
+  // ── Interview: configure ─────────────────────────────────────────────────
+  // The creator submits interview setup. Server assigns roles and tells BOTH
+  // participants their role + that AI assistance is active (disclosure).
+  socket.on('interview:configure', ({ roomId, config } = {}) => {
+    if (!roomId || !socket.rooms.has(roomId)) return;
+
+    // Don't allow reconfiguring once the interview has started.
+    const existing = getInterview(roomId);
+    if (existing?.started && !existing?.ended) return;
+
+    const interview = configureInterview(roomId, config, socket.id);
+    if (!interview) return;
+
+    // Both roles must be resolvable (i.e. the partner has joined) before we
+    // announce roles; otherwise setup was submitted too early.
+    if (!interview.roles.interviewerId || !interview.roles.candidateId) return;
+
+    const { interviewerId, candidateId } = interview.roles;
+
+    // Tell each participant their own role. Disclosure banner shows for both.
+    if (interviewerId) {
+      io.to(interviewerId).emit('interview:role', {
+        role: 'interviewer',
+        config: interview.config,
+        phase: interview.phase,
+        aiAssisted: true,
+      });
+    }
+    if (candidateId) {
+      io.to(candidateId).emit('interview:role', {
+        role: 'candidate',
+        config: interview.config,
+        phase: interview.phase,
+        aiAssisted: true,
+      });
+    }
+  });
+
+  // ── Interview: start ─────────────────────────────────────────────────────
+  socket.on('interview:start', async ({ roomId } = {}) => {
+    if (!roomId || !socket.rooms.has(roomId)) return;
+
+    const interview = startInterview(roomId);
+    if (!interview) return;
+
+    io.to(roomId).emit('interview:started', { phase: interview.phase });
+
+    // ── Duration enforcement ──────────────────────────────────────────────
+    // Emit an absolute deadline so both clients can render a synced countdown
+    // and a 2-minute warning; the server auto-ends when the time expires.
+    const durationMinutes = Number(interview.config?.durationMinutes) || 0;
+    if (durationMinutes > 0) {
+      const deadline = Date.now() + durationMinutes * 60 * 1000;
+      interview.deadline = deadline;
+      io.to(roomId).emit('interview:deadline', { deadline, phase: interview.phase });
+
+      if (durationTimers.has(roomId)) {
+        clearTimeout(durationTimers.get(roomId));
+      }
+      const timer = setTimeout(() => {
+        durationTimers.delete(roomId);
+        endInterviewForRoom(roomId, { reason: 'time-expired' }).catch((err) =>
+          console.error(`[Interview] auto-end failed: ${err.message}`)
+        );
+      }, durationMinutes * 60 * 1000);
+      durationTimers.set(roomId, timer);
+    }
+
+    // If the candidate is set to start, immediately recommend an AI-generated
+    // opening question to the interviewer only (no hardcoded fallback text
+    // unless the AI is unavailable).
+    if (interview.config?.whoStarts === 'candidate' && interview.roles.interviewerId) {
+      let opener = null;
+      if (interviewAssistant.isConfigured()) {
+        opener = await interviewAssistant.generateOpeningQuestion({
+          config: interview.config,
+        });
+      }
+
+      // Minimal safe fallback only if the AI call is unavailable/failed.
+      if (!opener) {
+        opener = {
+          question: `To start, walk me through your experience with ${interview.config?.domain || 'this area'}.`,
+          expected_answer: [
+            'A relevant summary of hands-on experience',
+            'Specific projects or problems tackled',
+            'Depth appropriate to the stated experience level',
+          ],
+          difficulty: 'Easy',
+          skills: ['Communication'],
+          follow_up: 'Which part of that are you most confident in?',
+          candidate_level: interview.config?.experience || 'Unknown',
+          confidence_estimate: 'n/a',
+          topics_covered: [],
+          remaining_topics: [],
+          reasoning: 'Fallback opener (AI assistant unavailable).',
+        };
+      }
+
+      if (opener.question) {
+        interview.askedQuestions.push(opener.question);
+        mergeTracking(roomId, opener);
+      }
+
+      io.to(interview.roles.interviewerId).emit('interview:assistant-update', {
+        phase: interview.phase,
+        recommendation: opener,
+        evaluation: null,
+        tracking: getTrackingSnapshot(roomId),
+      });
+    }
+  });
+
+  // ── Interview: switch roles ──────────────────────────────────────────────
+  // Generates a feedback report for the participant who just finished being
+  // interviewed, then flips roles and re-routes AI assistance.
+  socket.on('interview:switch-roles', async ({ roomId } = {}) => {
+    if (!roomId || !socket.rooms.has(roomId)) return;
+
+    const interview = getInterview(roomId);
+    if (!interview || !interview.started) return;
+
+    const outgoingCandidateId = interview.roles.candidateId;
+    const interviewerId = interview.roles.interviewerId;
+
+    // Build the report from the current phase transcript BEFORE swapping.
+    let report = null;
+    if (interviewAssistant.isConfigured()) {
+      report = await interviewAssistant.generateReport({
+        config: interview.config,
+        transcriptBuffer: interview.transcriptBuffer,
+        interviewerId,
+      });
+    }
+
+    // Deliver the report to the participant who was just the candidate.
+    if (outgoingCandidateId && report) {
+      io.to(outgoingCandidateId).emit('interview:turn-report', {
+        phase: interview.phase,
+        report,
+      });
+    }
+
+    // Flip roles + advance phase (also clears the phase transcript buffer).
+    const updated = switchInterviewRoles(roomId);
+    if (!updated) return;
+
+    // Fresh phase — reset the analysis watermark so the new turn is analyzed.
+    analysisWatermark.delete(roomId);
+
+    // Notify both participants of their NEW roles.
+    io.to(updated.roles.interviewerId).emit('interview:role', {
+      role: 'interviewer',
+      config: updated.config,
+      phase: updated.phase,
+      aiAssisted: true,
+    });
+    io.to(updated.roles.candidateId).emit('interview:role', {
+      role: 'candidate',
+      config: updated.config,
+      phase: updated.phase,
+      aiAssisted: true,
+    });
+
+    io.to(roomId).emit('interview:roles-switched', { phase: updated.phase });
+  });
+
+  // ── Interview: end ───────────────────────────────────────────────────────
+  // Produces a final report for the current candidate and marks the interview
+  // ended. Reports are disclosed to their own subject.
+  socket.on('interview:end', async ({ roomId } = {}) => {
+    if (!roomId || !socket.rooms.has(roomId)) return;
+    await endInterviewForRoom(roomId, { reason: 'manual' });
+  });
+
   /**
    * DISCONNECT
    * Built-in event. Clean up the room and notify partner.
@@ -214,6 +563,20 @@ io.on('connection', (socket) => {
     console.log(`[Socket] Disconnected: ${socket.id} | reason=${reason}`);
 
     transcriptionManager.stop(socket.id);
+
+    // Clear any pending AI analysis timer for this socket's room.
+    const affectedRoomId = getRoomIdForSocket(socket.id);
+    if (affectedRoomId && analysisTimers.has(affectedRoomId)) {
+      clearTimeout(analysisTimers.get(affectedRoomId));
+      analysisTimers.delete(affectedRoomId);
+    }
+    if (affectedRoomId) {
+      analysisWatermark.delete(affectedRoomId);
+    }
+    if (affectedRoomId && durationTimers.has(affectedRoomId)) {
+      clearTimeout(durationTimers.get(affectedRoomId));
+      durationTimers.delete(affectedRoomId);
+    }
 
     const { roomId, partnerId } = leaveRoom(socket.id);
 
