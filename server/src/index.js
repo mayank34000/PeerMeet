@@ -81,9 +81,9 @@ const io = new Server(server, {
   },
 });
 
-// ── AI Interview Assistant (Claude) ────────────────────────────────────────────
+// ── AI Interview Assistant (Gemini) ────────────────────────────────────────────
 const interviewAssistant = createInterviewAssistant({
-  apiKey: process.env.ANTHROPIC_API_KEY,
+  apiKey: process.env.GEMINI_API_KEY,
 });
 
 // Debounce timers per room so we analyze meaningful chunks, not every word.

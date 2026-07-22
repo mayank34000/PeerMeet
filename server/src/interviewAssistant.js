@@ -1,7 +1,7 @@
 /**
  * interviewAssistant.js
  *
- * Claude-backed interview assistant. Two responsibilities:
+ * Gemini-backed interview assistant. Two responsibilities:
  *   1. Generate ONE interview question at a time (JSON only).
  *   2. Evaluate the candidate's most recent answer(s) (JSON only).
  *
@@ -14,12 +14,12 @@
  *   The assistant only ever helps the *active interviewer* run a better
  *   interview — it never answers questions on the candidate's behalf.
  *
- * All Claude calls happen server-side; the API key never reaches any client.
+ * All Gemini calls happen server-side; the API key never reaches any client.
  */
 
-const Anthropic = require('@anthropic-ai/sdk');
+const { GoogleGenAI } = require('@google/genai');
 
-const MODEL = process.env.ANTHROPIC_MODEL || 'claude-sonnet-4-5-20250929';
+const MODEL = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
 const MAX_TOKENS = 1024;
 
 // The system prompt requested in the spec, adapted only to state disclosure
@@ -125,10 +125,39 @@ function renderTranscript(buffer, interviewerId) {
 }
 
 function createInterviewAssistant({ apiKey, logger = console }) {
-  const client = apiKey ? new Anthropic({ apiKey }) : null;
+  const client = apiKey ? new GoogleGenAI({ apiKey }) : null;
 
   function isConfigured() {
     return Boolean(client);
+  }
+
+  /**
+   * Shared Gemini call. Sends a system instruction + user message and asks for
+   * a JSON response via responseMimeType. Returns the raw text (still parsed
+   * by safeParseJson downstream, which tolerates any stray formatting).
+   *
+   * @param {string} system - system instruction
+   * @param {string} userMessage - the user turn
+   * @param {number} [maxTokens]
+   * @returns {Promise<string>} raw model text ('' on failure)
+   */
+  async function callGemini(system, userMessage, maxTokens = MAX_TOKENS) {
+    if (!client) {
+      logger.error('[Assistant] GEMINI_API_KEY not configured');
+      return '';
+    }
+    const response = await client.models.generateContent({
+      model: MODEL,
+      contents: userMessage,
+      config: {
+        systemInstruction: system,
+        responseMimeType: 'application/json',
+        maxOutputTokens: maxTokens,
+        temperature: 0.7,
+      },
+    });
+    // The SDK exposes a convenience `.text` getter that concatenates parts.
+    return response?.text || '';
   }
 
   /**
@@ -142,7 +171,7 @@ function createInterviewAssistant({ apiKey, logger = console }) {
    */
   async function generateOpeningQuestion({ config }) {
     if (!client) {
-      logger.error('[Assistant] ANTHROPIC_API_KEY not configured');
+      logger.error('[Assistant] GEMINI_API_KEY not configured');
       return null;
     }
 
@@ -160,17 +189,7 @@ function createInterviewAssistant({ apiKey, logger = console }) {
     ].join('\n');
 
     try {
-      const response = await client.messages.create({
-        model: MODEL,
-        max_tokens: MAX_TOKENS,
-        system: SYSTEM_PROMPT,
-        messages: [{ role: 'user', content: userMessage }],
-      });
-
-      const text = response?.content?.[0]?.type === 'text'
-        ? response.content[0].text
-        : '';
-
+      const text = await callGemini(SYSTEM_PROMPT, userMessage);
       return safeParseJson(text);
     } catch (err) {
       logger.error(`[Assistant] generateOpeningQuestion error: ${err.message}`);
@@ -195,7 +214,7 @@ function createInterviewAssistant({ apiKey, logger = console }) {
     interviewerId,
   }) {
     if (!client) {
-      logger.error('[Assistant] ANTHROPIC_API_KEY not configured');
+      logger.error('[Assistant] GEMINI_API_KEY not configured');
       return null;
     }
 
@@ -220,17 +239,7 @@ function createInterviewAssistant({ apiKey, logger = console }) {
     ].join('\n');
 
     try {
-      const response = await client.messages.create({
-        model: MODEL,
-        max_tokens: MAX_TOKENS,
-        system: SYSTEM_PROMPT,
-        messages: [{ role: 'user', content: userMessage }],
-      });
-
-      const text = response?.content?.[0]?.type === 'text'
-        ? response.content[0].text
-        : '';
-
+      const text = await callGemini(SYSTEM_PROMPT, userMessage);
       const parsed = safeParseJson(text);
       if (!parsed) {
         logger.error('[Assistant] Failed to parse question JSON');
@@ -267,17 +276,7 @@ function createInterviewAssistant({ apiKey, logger = console }) {
     ].join('\n');
 
     try {
-      const response = await client.messages.create({
-        model: MODEL,
-        max_tokens: MAX_TOKENS,
-        system: EVAL_SYSTEM_PROMPT,
-        messages: [{ role: 'user', content: userMessage }],
-      });
-
-      const text = response?.content?.[0]?.type === 'text'
-        ? response.content[0].text
-        : '';
-
+      const text = await callGemini(EVAL_SYSTEM_PROMPT, userMessage);
       return safeParseJson(text);
     } catch (err) {
       logger.error(`[Assistant] evaluateAnswer error: ${err.message}`);
@@ -334,17 +333,7 @@ All numeric scores are integers 0-100.`;
     ].join('\n');
 
     try {
-      const response = await client.messages.create({
-        model: MODEL,
-        max_tokens: 2048,
-        system: reportSystem,
-        messages: [{ role: 'user', content: userMessage }],
-      });
-
-      const text = response?.content?.[0]?.type === 'text'
-        ? response.content[0].text
-        : '';
-
+      const text = await callGemini(reportSystem, userMessage, 2048);
       return safeParseJson(text);
     } catch (err) {
       logger.error(`[Assistant] generateReport error: ${err.message}`);
