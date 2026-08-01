@@ -387,7 +387,12 @@ function AssistantPanel({ recommendation, evaluation, tracking, summary, config,
         )}
       </div>
 
-      <div className="flex flex-col gap-2 mt-auto">
+      {/* Sticky, not mt-auto: the Copilot sections above can add up to more
+          than the panel's max-h-[70vh], so mt-auto would just leave these
+          as the last item in a long scroll — effectively invisible during
+          a live interview. Sticky keeps them reachable at all times,
+          regardless of how much Copilot content is above. */}
+      <div className="flex flex-col gap-2 sticky bottom-0 -mx-4 -mb-4 px-4 pb-4 pt-3 glass-dark border-t border-white/10">
         <button onClick={onSwitchRoles} className="glass py-2.5 rounded-xl text-xs font-medium text-slate-200 hover:text-white border border-white/10">
           Switch roles (generate candidate report)
         </button>
