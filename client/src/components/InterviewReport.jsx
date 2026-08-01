@@ -91,6 +91,12 @@ function InterviewReport({ report, isFinal, onClose }) {
           This is your performance feedback from the round you were just interviewed in.
         </p>
 
+        {report.unavailable && (
+          <p className="text-xs text-amber-300 bg-amber-500/10 border border-amber-500/20 rounded-lg px-3 py-2 mb-4">
+            The AI assistant couldn't generate detailed feedback for this session. Your transcript was still recorded — scores below are unavailable.
+          </p>
+        )}
+
         <div className={`inline-block px-4 py-1.5 rounded-full border text-sm font-semibold mb-4 ${recommendationTone(report.final_recommendation)}`}>
           {report.final_recommendation || 'No recommendation'}
         </div>

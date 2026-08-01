@@ -5,27 +5,40 @@
  * Call audio/video still flows directly peer-to-peer via WebRTC.
  * Only each participant's own microphone chunks are relayed for transcription.
  *
+ * Participant identity: every participant carries a client-generated, stable
+ * `participantId` (persisted in sessionStorage across page refreshes) in
+ * addition to their ephemeral `socket.id`. Room membership and interview
+ * roles are keyed on `participantId` so a reconnect (network blip or page
+ * refresh) can reclaim the same slot/role instead of being treated as a
+ * brand-new participant. See roomManager.js for the participant model.
+ *
  * Socket.io Events:
  *   Incoming (client → server):
- *     - create-room   : Create a new room as initiator
- *     - join-room     : Join existing room as receiver
+ *     - create-room   : { roomId, participantId } — create a new room
+ *     - join-room     : { roomId, participantId } — join OR reconnect to a
+ *                        room; reconnect is detected when participantId
+ *                        already holds a slot in that room
  *     - signal        : Forward SDP offer/answer or ICE candidate to partner
- *     - transcription:start : Start this participant's Deepgram stream
+ *     - transcription:start : { roomId, mimeType } — start this participant's Deepgram stream
  *     - transcription:audio : Send this participant's microphone audio chunk
  *     - transcription:stop  : Stop this participant's Deepgram stream
- *     - disconnect    : Built-in; auto cleanup
+ *     - ice-servers:request : Request the current STUN/TURN server list
+ *     - disconnect    : Built-in; marks the participant's slot disconnected
+ *                        (not removed — see roomManager.leaveRoom)
  *
  *   Outgoing (server → client):
  *     - room-created  : Confirm room creation with roomId
- *     - user-joined   : Notify initiator that partner joined (with partner socketId)
- *     - ready         : Tell receiver the initiator is ready (with initiator socketId)
+ *     - room-exists   : create-room hit an already-existing room (client falls back to join-room)
+ *     - user-joined   : Notify the other participant that someone joined/reconnected
+ *     - ready         : Tell the joining/reconnecting participant who the other side is
  *     - return-signal : Deliver signal data to target peer
  *     - user-left     : Notify remaining peer that partner disconnected
- *     - room-full     : Reject 3rd participant
- *     - room-not-found: Reject joiner with invalid room ID
- *     - transcription:interim : Send interim transcript only to the speaker
- *     - transcription:final   : Broadcast final transcript to the room
- *     - transcription:error   : Report Deepgram setup/streaming errors
+ *     - room-full     : Reject a 3rd distinct participant
+ *     - room-not-found: Reject joiner with invalid/abandoned room ID (client falls back to create-room if it expected to be first)
+ *     - transcription:interim/final/error/recovered : live transcription lifecycle
+ *     - interview:*   : interview lifecycle — role, started, deadline, assistant-update,
+ *                        turn-report, roles-switched, ended — resent to a reconnecting
+ *                        participant via sendInterviewStateTo() so they catch up
  */
 
 require('dotenv').config();
@@ -45,8 +58,12 @@ const {
   switchInterviewRoles,
   appendTranscriptLine,
   mergeTracking,
+  recordSuggestedFollowUps,
+  recordSummarySignals,
+  getCopilotSummary,
   getTrackingSnapshot,
-  getRoomIdForSocket,
+  getSocketIdForParticipant,
+  getParticipantIdForSocket,
 } = require('./roomManager');
 const {
   createDeepgramTranscriptionManager,
@@ -57,7 +74,11 @@ const app = express();
 const server = http.createServer(app);
 
 // ─── CORS ──────────────────────────────────────────────────────────────────────
-const CLIENT_URL = process.env.CLIENT_URL || 'http://localhost:5173';
+// Supports a comma-separated list so staging/prod can share one deploy.
+const CLIENT_URL = (process.env.CLIENT_URL || 'http://localhost:5173')
+  .split(',')
+  .map((origin) => origin.trim())
+  .filter(Boolean);
 
 app.use(
   cors({
@@ -81,6 +102,42 @@ const io = new Server(server, {
   },
 });
 
+// ─── ICE servers (WebRTC NAT traversal) ─────────────────────────────────────────
+// Credentials live only in server env — never shipped in client source, where
+// anyone could extract them from the bundle and exhaust/abuse the TURN quota.
+function buildIceServers() {
+  const servers = [{ urls: 'stun:stun.l.google.com:19302' }];
+
+  const turnUrls = (process.env.TURN_URLS || '')
+    .split(',')
+    .map((u) => u.trim())
+    .filter(Boolean);
+  const turnUsername = process.env.TURN_USERNAME;
+  const turnCredential = process.env.TURN_CREDENTIAL;
+
+  if (turnUrls.length && turnUsername && turnCredential) {
+    for (const urls of turnUrls) {
+      servers.push({ urls, username: turnUsername, credential: turnCredential });
+    }
+  }
+
+  return servers;
+}
+
+/**
+ * Emit to a participant by their STABLE participantId, resolving it to
+ * whatever socket they're currently connected on (io.to() requires an actual
+ * socket/room id — a participantId is neither). No-ops safely if the
+ * participant is currently disconnected (e.g. mid-reconnect gap); the
+ * interview state itself (lastRecommendation/lastTurnReport/etc.) is what
+ * lets them catch up once they reconnect, via sendInterviewStateTo().
+ */
+function emitToParticipant(roomId, participantId, event, payload) {
+  const socketId = getSocketIdForParticipant(roomId, participantId);
+  if (!socketId) return;
+  io.to(socketId).emit(event, payload);
+}
+
 // ── AI Interview Assistant (Gemini) ────────────────────────────────────────────
 const interviewAssistant = createInterviewAssistant({
   apiKey: process.env.GEMINI_API_KEY,
@@ -91,8 +148,14 @@ const analysisTimers = new Map();
 // Track how much of each room's transcript we've already analyzed, so we skip
 // redundant AI calls when nothing new (or nothing from the candidate) arrived.
 const analysisWatermark = new Map(); // roomId -> { lineCount, candidateChars }
+// Rooms currently mid-Gemini-call, so overlapping debounce timers don't fire
+// a second concurrent analysis for the same room.
+const analysisInFlight = new Set();
 const ANALYSIS_DEBOUNCE_MS = 4000;
 const MIN_NEW_CANDIDATE_CHARS = 40; // don't call AI on trivial fragments
+// Bounds each Gemini analysis call — the SDK sets no request timeout of its
+// own, and analysisInFlight can only clear once the call settles.
+const ANALYSIS_TIMEOUT_MS = 20_000;
 
 /**
  * Decide whether a room has enough NEW candidate speech to justify an AI call.
@@ -132,39 +195,77 @@ async function runAssistantAnalysis(roomId) {
   const { worth, measurement } = shouldAnalyze(interview, roomId);
   if (!worth) return;
 
-  // Commit the watermark up front so overlapping timers don't double-call on
-  // the same content.
-  analysisWatermark.set(roomId, measurement);
+  // Guard against overlapping timers double-calling on the same content
+  // (independent of the watermark, which we now only commit on success —
+  // committing it up front meant a failed Gemini call permanently skipped
+  // that chunk of candidate speech until enough further speech accumulated).
+  //
+  // Because this guard can only be cleared once the in-flight call settles,
+  // it's bounded by ANALYSIS_TIMEOUT_MS below — the Gemini SDK sets no
+  // request timeout of its own, so an unbounded call here would otherwise
+  // permanently block all future AI assistance for this room.
+  if (analysisInFlight.has(roomId)) return;
+  analysisInFlight.add(roomId);
 
-  // Generate the next question + evaluate current answers in parallel.
-  const [recommendation, evaluation] = await Promise.all([
-    interviewAssistant.generateQuestion({
-      config: interview.config,
-      transcriptBuffer: interview.transcriptBuffer,
-      askedQuestions: interview.askedQuestions,
-      interviewerId,
-    }),
-    interviewAssistant.evaluateAnswer({
-      config: interview.config,
-      transcriptBuffer: interview.transcriptBuffer,
-      interviewerId,
-    }),
-  ]);
+  let recommendation = null;
+  let evaluation = null;
+  try {
+    // Generate the next question + evaluate current answers in parallel,
+    // bounded so a hung Gemini call can't wedge this room's analysis guard.
+    [recommendation, evaluation] = await Promise.race([
+      Promise.all([
+        interviewAssistant.generateQuestion({
+          config: interview.config,
+          transcriptBuffer: interview.transcriptBuffer,
+          askedQuestions: interview.askedQuestions,
+          interviewerId,
+        }),
+        interviewAssistant.evaluateAnswer({
+          config: interview.config,
+          transcriptBuffer: interview.transcriptBuffer,
+          interviewerId,
+          candidateId: interview.roles.candidateId,
+          askedQuestions: interview.askedQuestions,
+          suggestedFollowUps: interview.suggestedFollowUps,
+          difficultyProgression: interview.difficultyProgression,
+        }),
+      ]),
+      new Promise((_, reject) =>
+        setTimeout(() => reject(new Error('AI analysis timed out')), ANALYSIS_TIMEOUT_MS)
+      ),
+    ]);
+  } finally {
+    analysisInFlight.delete(roomId);
+  }
 
+  // Only advance the watermark once we actually got a usable result —
+  // otherwise a transient Gemini failure would permanently skip this chunk
+  // of candidate speech.
   if (recommendation?.question) {
+    analysisWatermark.set(roomId, measurement);
     interview.askedQuestions.push(recommendation.question);
     mergeTracking(roomId, recommendation);
+    interview.lastRecommendation = recommendation;
   }
   if (evaluation) {
     interview.evaluation = evaluation;
+    // Track suggested follow-ups so future analysis cycles this phase don't
+    // re-suggest the same probe to the interviewer.
+    recordSuggestedFollowUps(roomId, evaluation);
+    // Accumulate into the Copilot's running summary — pure aggregation of
+    // data we already have, zero additional AI latency.
+    recordSummarySignals(roomId, evaluation);
   }
 
-  // Emit to the interviewer socket only — never to the room or candidate.
-  io.to(interviewerId).emit('interview:assistant-update', {
+  // Emit to the interviewer's CURRENT socket only — never to the room or
+  // candidate. Resolved dynamically since interviewerId is a participantId,
+  // not a socket.id (it must survive a reconnect).
+  emitToParticipant(roomId, interviewerId, 'interview:assistant-update', {
     phase: interview.phase,
     recommendation: recommendation || null,
     evaluation: evaluation || null,
     tracking: getTrackingSnapshot(roomId),
+    summary: getCopilotSummary(roomId),
   });
 }
 
@@ -179,6 +280,34 @@ function scheduleAssistantAnalysis(roomId) {
     );
   }, ANALYSIS_DEBOUNCE_MS);
   analysisTimers.set(roomId, timer);
+}
+
+/**
+ * Minimal safe fallback so a participant ALWAYS gets a report object when
+ * their turn ends, even if Gemini is unconfigured, times out, or errors
+ * (e.g. an invalid/deprecated model). Without this, `report` stays null and
+ * 'interview:turn-report' is never sent at all — the participant would
+ * silently never see any feedback, with no error shown anywhere.
+ * Mirrors the existing fallback-opener pattern used in 'interview:start'.
+ * @param {object} interview
+ */
+function buildFallbackReport(interview) {
+  return {
+    overall_score: null,
+    technical_score: null,
+    communication_score: null,
+    confidence_score: null,
+    problem_solving_score: null,
+    topics_covered: interview.topicsCovered || [],
+    strengths: [],
+    weaknesses: [],
+    question_timeline: [],
+    suggestions: [
+      'The AI assistant could not generate detailed feedback for this session.',
+    ],
+    final_recommendation: 'Unavailable',
+    unavailable: true,
+  };
 }
 
 // Duration-enforcement timers per room (auto-end when time expires).
@@ -215,23 +344,115 @@ async function endInterviewForRoom(roomId, opts = {}) {
       config: interview.config,
       transcriptBuffer: interview.transcriptBuffer,
       interviewerId,
+      summary: getCopilotSummary(roomId),
     });
+  }
+  // Never leave the candidate with no report at all — degrade to a labeled
+  // fallback rather than silently skipping 'interview:turn-report'.
+  if (!report) {
+    report = buildFallbackReport(interview);
   }
 
   interview.ended = true;
+  interview.endedReason = opts.reason || 'manual';
 
   if (candidateId && report) {
-    io.to(candidateId).emit('interview:turn-report', {
+    interview.lastTurnReport = { forParticipantId: candidateId, report, final: true };
+    emitToParticipant(roomId, candidateId, 'interview:turn-report', {
       phase: interview.phase,
       report,
       final: true,
     });
   }
 
-  io.to(roomId).emit('interview:ended', {
+  // Both participants may be mid-reconnect — resolve each individually
+  // instead of relying on io.to(roomId), which only reaches sockets that
+  // are CURRENTLY joined to the Socket.io room.
+  for (const participantId of [interview.roles.interviewerId, interview.roles.candidateId]) {
+    emitToParticipant(roomId, participantId, 'interview:ended', {
+      phase: interview.phase,
+      reason: interview.endedReason,
+    });
+  }
+}
+
+/**
+ * Catch a reconnecting participant up on interview state they missed while
+ * their previous socket was dead — role, whether it's started, the
+ * countdown deadline, the latest AI recommendation (interviewer only), and
+ * either a pending turn report or the ended notice. Every emit here targets
+ * `socketId` directly (their brand-new connection) rather than resolving
+ * through emitToParticipant, since that's the one thing we know is live.
+ *
+ * @param {string} roomId
+ * @param {string} participantId - the reconnecting participant's stable id
+ * @param {string} socketId - their NEW socket, already joined to the room
+ */
+function sendInterviewStateTo(roomId, participantId, socketId) {
+  const interview = getInterview(roomId);
+  if (!interview || !interview.configured) return;
+
+  const role =
+    participantId === interview.roles.interviewerId
+      ? 'interviewer'
+      : participantId === interview.roles.candidateId
+      ? 'candidate'
+      : null;
+  if (!role) return;
+
+  io.to(socketId).emit('interview:role', {
+    role,
+    config: interview.config,
     phase: interview.phase,
-    reason: opts.reason || 'manual',
+    aiAssisted: true,
   });
+
+  if (interview.ended) {
+    io.to(socketId).emit('interview:ended', {
+      phase: interview.phase,
+      reason: interview.endedReason || 'manual',
+    });
+    if (
+      interview.lastTurnReport &&
+      interview.lastTurnReport.forParticipantId === participantId
+    ) {
+      io.to(socketId).emit('interview:turn-report', {
+        phase: interview.phase,
+        report: interview.lastTurnReport.report,
+        final: interview.lastTurnReport.final,
+      });
+    }
+    return;
+  }
+
+  if (!interview.started) return;
+
+  io.to(socketId).emit('interview:started', { phase: interview.phase });
+
+  if (interview.deadline) {
+    io.to(socketId).emit('interview:deadline', { deadline: interview.deadline, phase: interview.phase });
+  }
+
+  if (
+    interview.lastTurnReport &&
+    interview.lastTurnReport.forParticipantId === participantId
+  ) {
+    io.to(socketId).emit('interview:turn-report', {
+      phase: interview.phase,
+      report: interview.lastTurnReport.report,
+      final: interview.lastTurnReport.final,
+    });
+  }
+
+  if (role === 'interviewer') {
+    io.to(socketId).emit('interview:assistant-update', {
+      phase: interview.phase,
+      recommendation: interview.lastRecommendation || null,
+      evaluation: interview.evaluation || null,
+      tracking: getTrackingSnapshot(roomId),
+      summary: getCopilotSummary(roomId),
+    });
+  }
 }
 
 const transcriptionManager = createDeepgramTranscriptionManager({
@@ -241,13 +462,22 @@ const transcriptionManager = createDeepgramTranscriptionManager({
   },
   onFinalTranscript: (payload) => {
     // Existing behavior: broadcast the shared transcript to the whole room.
+    // Deliberately keeps the raw socket.id as speakerId — the client only
+    // ever compares it against its OWN live socket.id ("You" vs
+    // "Participant"), which is exactly what's live-accurate here.
     io.to(payload.roomId).emit('transcription:final', payload);
 
     // Additive: buffer the line into interview state and schedule AI analysis.
+    // Stored using the speaker's STABLE participantId (not socket.id) so the
+    // buffer stays coherent with interview.roles across a reconnect — a
+    // participant's socket.id changes on reconnect, their participantId
+    // does not.
     const interview = getInterview(payload.roomId);
     if (interview && interview.started && !interview.ended) {
+      const speakerParticipantId =
+        getParticipantIdForSocket(payload.roomId, payload.speakerId) || payload.speakerId;
       appendTranscriptLine(payload.roomId, {
-        speakerId: payload.speakerId,
+        speakerId: speakerParticipantId,
         text: payload.text,
         timestamp: payload.timestamp,
       });
@@ -257,6 +487,9 @@ const transcriptionManager = createDeepgramTranscriptionManager({
   onError: (socketId, message) => {
     io.to(socketId).emit('transcription:error', { message });
   },
+  onReconnected: (socketId) => {
+    io.to(socketId).emit('transcription:recovered');
+  },
 });
 
 // ─── Socket.io Signaling Logic ────────────────────────────────────────────────
@@ -264,20 +497,33 @@ io.on('connection', (socket) => {
   console.log(`[Socket] Connected: ${socket.id}`);
 
   /**
-   * CREATE-ROOM
-   * First participant creates a room and becomes the initiator.
-   * The server registers the room and confirms creation.
+   * ICE-SERVERS:REQUEST
+   * Deliver the current STUN/TURN server list over the authenticated socket
+   * connection instead of hardcoding credentials in client source.
    */
-  socket.on('create-room', (roomId) => {
-    console.log(`[Room] create-room | roomId=${roomId} | socketId=${socket.id}`);
+  socket.on('ice-servers:request', () => {
+    socket.emit('ice-servers:response', { iceServers: buildIceServers() });
+  });
+
+  /**
+   * CREATE-ROOM
+   * First participant creates a room and becomes the initiator. Also used
+   * as the fallback when 'join-room' comes back room-not-found for someone
+   * who expects to be the initiator (e.g. their room was fully abandoned
+   * and needs recreating) — see the 'join-room'-driven client fallback.
+   */
+  socket.on('create-room', ({ roomId, participantId } = {}) => {
+    console.log(`[Room] create-room | roomId=${roomId} | participantId=${participantId} | socketId=${socket.id}`);
+
+    if (!roomId || !participantId) return;
 
     if (roomExists(roomId)) {
-      // Room already exists — try to join instead (edge case)
+      // Room already exists — the client falls back to join-room.
       socket.emit('room-exists', { roomId });
       return;
     }
 
-    createRoom(roomId, socket.id);
+    createRoom(roomId, participantId, socket.id);
     socket.join(roomId);
     socket.emit('room-created', { roomId });
 
@@ -286,15 +532,25 @@ io.on('connection', (socket) => {
 
   /**
    * JOIN-ROOM
-   * Second participant joins an existing room.
-   * If room is full (2 participants) → send room-full.
-   * If room doesn't exist → send room-not-found.
-   * On success → notify both participants.
+   * Join an existing room as either a fresh second participant OR — when
+   * `participantId` already holds a slot in this room — a RECONNECT (network
+   * blip or page refresh), which reclaims that slot in place so interview
+   * roles/state survive.
+   *   - Room is full (2 DIFFERENT participants) → room-full.
+   *   - Room doesn't exist → room-not-found (client falls back to
+   *     create-room if it expects to be the initiator).
+   *   - On success → notify both participants; on reconnect, also resync
+   *     the reconnecting participant's interview state.
    */
-  socket.on('join-room', (roomId) => {
-    console.log(`[Room] join-room | roomId=${roomId} | socketId=${socket.id}`);
+  socket.on('join-room', ({ roomId, participantId } = {}) => {
+    console.log(`[Room] join-room | roomId=${roomId} | participantId=${participantId} | socketId=${socket.id}`);
 
-    const result = joinRoom(roomId, socket.id);
+    if (!roomId || !participantId) {
+      socket.emit('room-not-found', { roomId });
+      return;
+    }
+
+    const result = joinRoom(roomId, participantId, socket.id);
 
     if (result.notFound) {
       socket.emit('room-not-found', { roomId });
@@ -309,14 +565,32 @@ io.on('connection', (socket) => {
     // Join the Socket.io room (for targeting)
     socket.join(roomId);
 
-    // Tell the initiator (participant A) that B has joined
-    // Initiator will create SimplePeer with initiator=true and send an offer
+    if (result.reconnected) {
+      // Tell this participant who the current partner is, exactly like a
+      // fresh 'ready' — their client destroys any stale peer and creates a
+      // new one as the receiver.
+      socket.emit('ready', { initiatorId: result.partnerId });
+      // Tell the (still-connected) partner this participant is back, so
+      // THEY create a fresh peer as the initiator.
+      if (result.partnerId) {
+        io.to(result.partnerId).emit('user-joined', { signal: null, callerId: socket.id });
+      }
+      // Resync interview role/state — they missed whatever was emitted to
+      // their previous (now-dead) socket while disconnected.
+      sendInterviewStateTo(roomId, participantId, socket.id);
+
+      console.log(`[Room] ${socket.id} reconnected to room ${roomId} as participant ${participantId}`);
+      return;
+    }
+
+    // Fresh join: tell the initiator (participant A) that B has joined.
+    // Initiator will create SimplePeer with initiator=true and send an offer.
     socket.to(result.partnerId).emit('user-joined', {
       signal: null,
       callerId: socket.id,
     });
 
-    // Tell participant B who the initiator is so they can set up SimplePeer
+    // Tell participant B who the initiator is so they can set up SimplePeer.
     socket.emit('ready', {
       initiatorId: result.partnerId,
     });
@@ -344,7 +618,7 @@ io.on('connection', (socket) => {
    * Start an independent Deepgram stream for this participant.
    * The client must already be in the Socket.io room it is transcribing for.
    */
-  socket.on('transcription:start', ({ roomId } = {}) => {
+  socket.on('transcription:start', ({ roomId, mimeType } = {}) => {
     if (!roomId || !socket.rooms.has(roomId)) {
       socket.emit('transcription:error', {
         message: 'Join a meeting room before starting transcription.',
@@ -355,6 +629,7 @@ io.on('connection', (socket) => {
     const started = transcriptionManager.start({
       socketId: socket.id,
       roomId,
+      mimeType,
     });
 
     if (started) {
@@ -385,12 +660,23 @@ io.on('connection', (socket) => {
   // participants their role + that AI assistance is active (disclosure).
   socket.on('interview:configure', ({ roomId, config } = {}) => {
     if (!roomId || !socket.rooms.has(roomId)) return;
+    const myParticipantId = getParticipantIdForSocket(roomId, socket.id);
+    if (!myParticipantId) return;
 
     // Don't allow reconfiguring once the interview has started.
     const existing = getInterview(roomId);
     if (existing?.started && !existing?.ended) return;
 
-    const interview = configureInterview(roomId, config, socket.id);
+    // Only the participant who originally configured the interview (the
+    // meeting host) may (re)configure it. This must NOT be checked against
+    // roles.interviewerId — when whoStarts === 'candidate' the host is
+    // assigned the CANDIDATE role, so anchoring on interviewerId would
+    // incorrectly lock the host out of their own setup.
+    if (existing?.configured && existing.configuredBy && existing.configuredBy !== myParticipantId) {
+      return;
+    }
+
+    const interview = configureInterview(roomId, config, myParticipantId);
     if (!interview) return;
 
     // Both roles must be resolvable (i.e. the partner has joined) before we
@@ -400,32 +686,38 @@ io.on('connection', (socket) => {
     const { interviewerId, candidateId } = interview.roles;
 
     // Tell each participant their own role. Disclosure banner shows for both.
-    if (interviewerId) {
-      io.to(interviewerId).emit('interview:role', {
-        role: 'interviewer',
-        config: interview.config,
-        phase: interview.phase,
-        aiAssisted: true,
-      });
-    }
-    if (candidateId) {
-      io.to(candidateId).emit('interview:role', {
-        role: 'candidate',
-        config: interview.config,
-        phase: interview.phase,
-        aiAssisted: true,
-      });
-    }
+    emitToParticipant(roomId, interviewerId, 'interview:role', {
+      role: 'interviewer',
+      config: interview.config,
+      phase: interview.phase,
+      aiAssisted: true,
+    });
+    emitToParticipant(roomId, candidateId, 'interview:role', {
+      role: 'candidate',
+      config: interview.config,
+      phase: interview.phase,
+      aiAssisted: true,
+    });
   });
 
   // ── Interview: start ─────────────────────────────────────────────────────
   socket.on('interview:start', async ({ roomId } = {}) => {
     if (!roomId || !socket.rooms.has(roomId)) return;
+    const myParticipantId = getParticipantIdForSocket(roomId, socket.id);
+    if (!myParticipantId) return;
+
+    const existing = getInterview(roomId);
+    // Only the meeting host (whoever submitted setup) may start the
+    // interview — anchored on configuredBy, not roles.interviewerId, since
+    // the host may have assigned themselves the candidate role.
+    if (!existing?.configuredBy || existing.configuredBy !== myParticipantId) return;
 
     const interview = startInterview(roomId);
     if (!interview) return;
 
-    io.to(roomId).emit('interview:started', { phase: interview.phase });
+    for (const participantId of [interview.roles.interviewerId, interview.roles.candidateId]) {
+      emitToParticipant(roomId, participantId, 'interview:started', { phase: interview.phase });
+    }
 
     // ── Duration enforcement ──────────────────────────────────────────────
     // Emit an absolute deadline so both clients can render a synced countdown
@@ -434,7 +726,9 @@ io.on('connection', (socket) => {
     if (durationMinutes > 0) {
       const deadline = Date.now() + durationMinutes * 60 * 1000;
       interview.deadline = deadline;
-      io.to(roomId).emit('interview:deadline', { deadline, phase: interview.phase });
+      for (const participantId of [interview.roles.interviewerId, interview.roles.candidateId]) {
+        emitToParticipant(roomId, participantId, 'interview:deadline', { deadline, phase: interview.phase });
+      }
 
       if (durationTimers.has(roomId)) {
         clearTimeout(durationTimers.get(roomId));
@@ -482,13 +776,15 @@ io.on('connection', (socket) => {
       if (opener.question) {
         interview.askedQuestions.push(opener.question);
         mergeTracking(roomId, opener);
+        interview.lastRecommendation = opener;
       }
 
-      io.to(interview.roles.interviewerId).emit('interview:assistant-update', {
+      emitToParticipant(roomId, interview.roles.interviewerId, 'interview:assistant-update', {
         phase: interview.phase,
         recommendation: opener,
         evaluation: null,
         tracking: getTrackingSnapshot(roomId),
+        summary: getCopilotSummary(roomId),
       });
     }
   });
@@ -498,9 +794,13 @@ io.on('connection', (socket) => {
   // interviewed, then flips roles and re-routes AI assistance.
   socket.on('interview:switch-roles', async ({ roomId } = {}) => {
     if (!roomId || !socket.rooms.has(roomId)) return;
+    const myParticipantId = getParticipantIdForSocket(roomId, socket.id);
+    if (!myParticipantId) return;
 
     const interview = getInterview(roomId);
     if (!interview || !interview.started) return;
+    // Only the current interviewer may end their own turn / switch roles.
+    if (interview.roles.interviewerId !== myParticipantId) return;
 
     const outgoingCandidateId = interview.roles.candidateId;
     const interviewerId = interview.roles.interviewerId;
@@ -512,12 +812,18 @@ io.on('connection', (socket) => {
         config: interview.config,
         transcriptBuffer: interview.transcriptBuffer,
         interviewerId,
+        summary: getCopilotSummary(roomId),
       });
+    }
+    // Never leave the outgoing candidate with no report at all.
+    if (!report) {
+      report = buildFallbackReport(interview);
     }
 
     // Deliver the report to the participant who was just the candidate.
     if (outgoingCandidateId && report) {
-      io.to(outgoingCandidateId).emit('interview:turn-report', {
+      interview.lastTurnReport = { forParticipantId: outgoingCandidateId, report, final: false };
+      emitToParticipant(roomId, outgoingCandidateId, 'interview:turn-report', {
         phase: interview.phase,
         report,
       });
@@ -531,20 +837,22 @@ io.on('connection', (socket) => {
     analysisWatermark.delete(roomId);
 
     // Notify both participants of their NEW roles.
-    io.to(updated.roles.interviewerId).emit('interview:role', {
+    emitToParticipant(roomId, updated.roles.interviewerId, 'interview:role', {
       role: 'interviewer',
       config: updated.config,
       phase: updated.phase,
       aiAssisted: true,
     });
-    io.to(updated.roles.candidateId).emit('interview:role', {
+    emitToParticipant(roomId, updated.roles.candidateId, 'interview:role', {
       role: 'candidate',
       config: updated.config,
       phase: updated.phase,
       aiAssisted: true,
     });
 
-    io.to(roomId).emit('interview:roles-switched', { phase: updated.phase });
+    for (const participantId of [updated.roles.interviewerId, updated.roles.candidateId]) {
+      emitToParticipant(roomId, participantId, 'interview:roles-switched', { phase: updated.phase });
+    }
   });
 
   // ── Interview: end ───────────────────────────────────────────────────────
@@ -552,6 +860,13 @@ io.on('connection', (socket) => {
   // ended. Reports are disclosed to their own subject.
   socket.on('interview:end', async ({ roomId } = {}) => {
     if (!roomId || !socket.rooms.has(roomId)) return;
+    const myParticipantId = getParticipantIdForSocket(roomId, socket.id);
+    if (!myParticipantId) return;
+
+    const interview = getInterview(roomId);
+    // Only the current interviewer may end the interview.
+    if (!interview?.roles?.interviewerId || interview.roles.interviewerId !== myParticipantId) return;
+
     await endInterviewForRoom(roomId, { reason: 'manual' });
   });
 
@@ -564,25 +879,33 @@ io.on('connection', (socket) => {
 
     transcriptionManager.stop(socket.id);
 
-    // Clear any pending AI analysis timer for this socket's room.
-    const affectedRoomId = getRoomIdForSocket(socket.id);
-    if (affectedRoomId && analysisTimers.has(affectedRoomId)) {
-      clearTimeout(analysisTimers.get(affectedRoomId));
-      analysisTimers.delete(affectedRoomId);
-    }
-    if (affectedRoomId) {
-      analysisWatermark.delete(affectedRoomId);
-    }
-    if (affectedRoomId && durationTimers.has(affectedRoomId)) {
-      clearTimeout(durationTimers.get(affectedRoomId));
-      durationTimers.delete(affectedRoomId);
-    }
-
+    // leaveRoom() marks this participant's slot as disconnected but keeps
+    // it around (see roomManager.js) so a reconnect within the room's
+    // lifetime can reclaim it and its interview role — it only deletes the
+    // room once EVERY participant slot is disconnected.
     const { roomId, partnerId } = leaveRoom(socket.id);
 
     if (partnerId) {
       console.log(`[Room] Notifying partner ${partnerId} that ${socket.id} left room ${roomId}`);
       io.to(partnerId).emit('user-left', { socketId: socket.id });
+    }
+
+    // Only tear down room-scoped AI/duration timers once the room is
+    // TRULY abandoned (both participants disconnected). A lone drop may
+    // just be a transient network blip that reconnects within seconds —
+    // killing the duration timer here would mean the interview could
+    // never auto-end once time expires, and killing the analysis timer
+    // would silently stop AI assistance even after they reconnect.
+    if (roomId && !roomExists(roomId)) {
+      if (analysisTimers.has(roomId)) {
+        clearTimeout(analysisTimers.get(roomId));
+        analysisTimers.delete(roomId);
+      }
+      analysisWatermark.delete(roomId);
+      if (durationTimers.has(roomId)) {
+        clearTimeout(durationTimers.get(roomId));
+        durationTimers.delete(roomId);
+      }
     }
 
     if (roomId) {

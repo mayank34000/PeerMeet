@@ -30,6 +30,10 @@ export function useInterviewAssistant({ roomId }) {
   const [recommendation, setRecommendation] = useState(null);
   const [evaluation, setEvaluation] = useState(null);
   const [tracking, setTracking] = useState(null);
+  // Interview Copilot's continuously-updated summary (coverage, strategy,
+  // accumulated strengths/weaknesses, latest scores) — aggregated
+  // server-side from the same data as recommendation/evaluation above.
+  const [summary, setSummary] = useState(null);
 
   // Duration enforcement:
   const [deadline, setDeadline] = useState(null); // absolute ms timestamp
@@ -48,6 +52,7 @@ export function useInterviewAssistant({ roomId }) {
       if (payload.role !== 'interviewer') {
         setRecommendation(null);
         setEvaluation(null);
+        setSummary(null);
       }
     };
 
@@ -61,6 +66,7 @@ export function useInterviewAssistant({ roomId }) {
       if (payload.recommendation) setRecommendation(payload.recommendation);
       if (payload.evaluation) setEvaluation(payload.evaluation);
       if (payload.tracking) setTracking(payload.tracking);
+      if (payload.summary) setSummary(payload.summary);
     };
 
     const handleTurnReport = (payload) => {
@@ -73,6 +79,7 @@ export function useInterviewAssistant({ roomId }) {
       setRecommendation(null);
       setEvaluation(null);
       setTracking(null);
+      setSummary(null);
     };
 
     const handleDeadline = ({ deadline: d }) => {
@@ -142,6 +149,7 @@ export function useInterviewAssistant({ roomId }) {
     recommendation,
     evaluation,
     tracking,
+    summary,
     deadline,
     endedReason,
     turnReport,

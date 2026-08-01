@@ -12,7 +12,7 @@
  *  6. Handle leave: destroy peer, stop tracks, navigate home
  */
 
-import React, { useEffect, useRef, useCallback, useState } from 'react';
+import React, { useEffect, useRef, useCallback, useState, useMemo } from 'react';
 import { useParams, useSearchParams, useNavigate } from 'react-router-dom';
 import Navbar from '../components/Navbar.jsx';
 import VideoPlayer from '../components/VideoPlayer.jsx';
@@ -123,8 +123,8 @@ function TranscriptPanel({
         )}
 
         <div className="max-h-36 overflow-y-auto space-y-2 pr-1">
-          {finalTranscripts.map((item) => (
-            <p key={`${item.speakerId}-${item.timestamp}`} className="text-sm text-slate-200">
+          {finalTranscripts.map((item, index) => (
+            <p key={`${item.speakerId}-${item.timestamp}-${index}`} className="text-sm text-slate-200">
               <span className="font-semibold text-violet-300">
                 {item.speakerId === socket.id ? 'You' : 'Participant'}:
               </span>{' '}
@@ -144,6 +144,34 @@ function TranscriptPanel({
   );
 }
 
+// A stable identity for this participant, independent of the ephemeral
+// Socket.io `socket.id` (which changes on every reconnect). Persisted in
+// sessionStorage (survives a page refresh in this tab, cleared when the tab
+// closes) so the server can recognize "same participant, new socket" and
+// let them reclaim their interview role instead of being treated as a
+// brand-new joiner. Keyed per-room so distinct meetings don't collide.
+function getOrCreateParticipantId(roomId) {
+  const key = `peermeet:participantId:${roomId}`;
+  const makeId = () =>
+    typeof crypto !== 'undefined' && crypto.randomUUID
+      ? crypto.randomUUID()
+      : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+
+  try {
+    let id = sessionStorage.getItem(key);
+    if (!id) {
+      id = makeId();
+      sessionStorage.setItem(key, id);
+    }
+    return id;
+  } catch {
+    // sessionStorage unavailable (e.g. some private-browsing modes) — the
+    // meeting still works, it just won't survive a refresh as the same
+    // participant.
+    return makeId();
+  }
+}
+
 function MeetingRoom() {
   const { roomId } = useParams();
   const [searchParams] = useSearchParams();
@@ -152,6 +180,9 @@ function MeetingRoom() {
 
   // Determine if this user is the meeting creator (initiator)
   const isInitiator = searchParams.get('init') === 'true';
+
+  // Stable across reconnects/refreshes — see getOrCreateParticipantId above.
+  const participantId = useMemo(() => getOrCreateParticipantId(roomId), [roomId]);
 
   // Track whether we've already registered with the server
   const hasJoinedRef = useRef(false);
@@ -162,8 +193,14 @@ function MeetingRoom() {
   const [canTranscribe, setCanTranscribe] = useState(false);
 
   // ── Media Devices ──────────────────────────────────────────────────────────
+  // `localStream` is the VIDEO source (camera or, while sharing, the
+  // screen) — used for the local preview and WebRTC. `micStream` is always
+  // the original camera+mic stream regardless of screen sharing — it must
+  // be what live transcription reads from, or transcription silently dies
+  // the moment screen share starts (the display stream has no audio track).
   const {
     stream: localStream,
+    micStream,
     isLoading: mediaLoading,
     error: mediaError,
     isAudioEnabled,
@@ -196,11 +233,13 @@ function MeetingRoom() {
     finalTranscripts,
     transcriptionError,
     isTranscribing,
+    startTranscription,
+    stopTranscription,
   } = useDeepgramTranscription({
-    localStream,
+    micStream,
     roomId,
     isAudioEnabled,
-    isEnabled: Boolean(localStream && canTranscribe && !roomError),
+    isEnabled: Boolean(micStream && canTranscribe && !roomError),
   });
 
   // ── AI Interview Assistant (disclosed) ─────────────────────────────────────
@@ -213,6 +252,7 @@ function MeetingRoom() {
     recommendation,
     evaluation,
     tracking,
+    summary,
     deadline,
     ended,
     endedReason,
@@ -244,19 +284,17 @@ function MeetingRoom() {
   }, []);
 
   // ── Register with signaling server once local stream is ready ─────────────
+  // Always try join-room first — the server treats a matching participantId
+  // as a reconnect (reclaiming the same slot/interview role) rather than a
+  // fresh join. If the room genuinely doesn't exist yet, 'room-not-found'
+  // falls back to create-room below (only if we expect to be the creator).
   useEffect(() => {
     if (!localStream || hasJoinedRef.current) return;
 
     hasJoinedRef.current = true;
-
-    if (isInitiator) {
-      console.log('[MeetingRoom] Emitting create-room:', roomId);
-      socket.emit('create-room', roomId);
-    } else {
-      console.log('[MeetingRoom] Emitting join-room:', roomId);
-      socket.emit('join-room', roomId);
-    }
-  }, [localStream, roomId, isInitiator]);
+    console.log('[MeetingRoom] Emitting join-room:', roomId, 'participantId:', participantId);
+    socket.emit('join-room', { roomId, participantId });
+  }, [localStream, roomId, participantId]);
 
   // ── Socket event listeners for room state ─────────────────────────────────
   useEffect(() => {
@@ -291,9 +329,24 @@ function MeetingRoom() {
     };
 
     const handleRoomNotFound = () => {
+      // join-room found nothing. If we expect to be the creator, this is a
+      // truly fresh room (or one both participants fully abandoned) —
+      // create it. Otherwise it's a genuinely bad/expired room ID.
+      if (isInitiator) {
+        console.log('[MeetingRoom] Room not found — creating fresh as initiator');
+        socket.emit('create-room', { roomId, participantId });
+        return;
+      }
       setRoomError('not-found');
       setCanTranscribe(false);
       addToast('Meeting room not found.', 'error', 0);
+    };
+
+    const handleRoomExists = () => {
+      // Lost a create-vs-join race (e.g. duplicate tab) — the room exists
+      // now, so join it instead.
+      console.log('[MeetingRoom] Room already exists — joining instead');
+      socket.emit('join-room', { roomId, participantId });
     };
 
     socket.on('room-created', handleRoomCreated);
@@ -302,6 +355,7 @@ function MeetingRoom() {
     socket.on('user-left', handleUserLeft);
     socket.on('room-full', handleRoomFull);
     socket.on('room-not-found', handleRoomNotFound);
+    socket.on('room-exists', handleRoomExists);
 
     return () => {
       socket.off('room-created', handleRoomCreated);
@@ -310,8 +364,9 @@ function MeetingRoom() {
       socket.off('user-left', handleUserLeft);
       socket.off('room-full', handleRoomFull);
       socket.off('room-not-found', handleRoomNotFound);
+      socket.off('room-exists', handleRoomExists);
     };
-  }, [addToast, isInitiator, setupDismissed]);
+  }, [addToast, isInitiator, setupDismissed, roomId, participantId]);
 
   // ── Notify when connected ──────────────────────────────────────────────────
   useEffect(() => {
@@ -381,6 +436,44 @@ function MeetingRoom() {
       // handleLeave does explicit disconnect
     };
   }, []);
+
+  // ── Recover from a Socket.IO reconnect ─────────────────────────────────────
+  // A reconnect issues a brand-new socket.id, which orphans this room's
+  // server-side signaling membership (roomManager) and its Deepgram stream
+  // (keyed by socket.id). Rejoin the room and re-arm transcription so a
+  // transient network drop doesn't silently kill the call/transcript.
+  // `socket.js` connects eagerly at module load and this SPA navigates
+  // Home → MeetingRoom without a page reload, so the socket is frequently
+  // ALREADY connected by the time this component mounts. Seeding the ref
+  // from the current connection state (rather than always `false`) ensures
+  // the next 'connect' event is correctly recognized as a reconnect instead
+  // of being misclassified as the initial connect and silently skipped.
+  const wasEverConnectedRef = useRef(socket.connected);
+  useEffect(() => {
+    const handleConnect = () => {
+      if (!wasEverConnectedRef.current) {
+        wasEverConnectedRef.current = true;
+        return;
+      }
+
+      console.log('[MeetingRoom] Socket reconnected — rejoining room:', roomId);
+      destroyPeer();
+      setRemoteJoined(false);
+      // Our stable participantId lets the server recognize this as a
+      // reconnect (reclaiming our interview role) rather than a fresh
+      // join; it falls back to 'room-not-found' → create-room (handled by
+      // the existing listener) if the room was fully abandoned.
+      socket.emit('join-room', { roomId, participantId });
+
+      stopTranscription();
+      if (isAudioEnabled) {
+        startTranscription();
+      }
+    };
+
+    socket.on('connect', handleConnect);
+    return () => socket.off('connect', handleConnect);
+  }, [roomId, participantId, destroyPeer, stopTranscription, startTranscription, isAudioEnabled]);
 
   // ── Render ─────────────────────────────────────────────────────────────────
 
@@ -526,6 +619,7 @@ function MeetingRoom() {
               recommendation={recommendation}
               evaluation={evaluation}
               tracking={tracking}
+              summary={summary}
               config={interviewConfig}
               onSwitchRoles={switchRoles}
               onEndInterview={endInterview}

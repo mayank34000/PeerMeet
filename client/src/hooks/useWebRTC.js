@@ -38,31 +38,10 @@ export const ConnectionStatus = {
   ERROR: 'error',
 };
 
-const ICE_SERVERS = [
-  {
-    urls: "stun:stun.relay.metered.ca:80",
-  },
-  {
-    urls: "turn:global.relay.metered.ca:80",
-    username: "d0ed5c298c5f4941e8475fc5",
-    credential: "Epu+5UssGX48itfr",
-  },
-  {
-    urls: "turn:global.relay.metered.ca:80?transport=tcp",
-    username: "d0ed5c298c5f4941e8475fc5",
-    credential: "Epu+5UssGX48itfr",
-  },
-  {
-    urls: "turn:global.relay.metered.ca:443",
-    username: "d0ed5c298c5f4941e8475fc5",
-    credential: "Epu+5UssGX48itfr",
-  },
-  {
-    urls: "turns:global.relay.metered.ca:443?transport=tcp",
-    username: "d0ed5c298c5f4941e8475fc5",
-    credential: "Epu+5UssGX48itfr",
-  },
-];
+// Minimal fallback so peer creation never has a completely empty ICE list;
+// the real (TURN-included) list is fetched from the server below, since
+// TURN credentials must never live in client source.
+const FALLBACK_ICE_SERVERS = [{ urls: 'stun:stun.l.google.com:19302' }];
 
 export function useWebRTC({ localStream, roomId, isInitiator }) {
   const [remoteStream, setRemoteStream] = useState(null);
@@ -73,6 +52,24 @@ export function useWebRTC({ localStream, roomId, isInitiator }) {
   const peerRef = useRef(null);
   const partnerSocketIdRef = useRef(null);
   const isDestroyedRef = useRef(false);
+  const iceServersRef = useRef(FALLBACK_ICE_SERVERS);
+
+  // ─── Fetch STUN/TURN servers from the server (credentials never ship in
+  // client source) ─────────────────────────────────────────────────────────
+  useEffect(() => {
+    const handleIceServers = ({ iceServers } = {}) => {
+      if (Array.isArray(iceServers) && iceServers.length) {
+        iceServersRef.current = iceServers;
+      }
+    };
+
+    socket.on('ice-servers:response', handleIceServers);
+    socket.emit('ice-servers:request');
+
+    return () => {
+      socket.off('ice-servers:response', handleIceServers);
+    };
+  }, []);
 
   // ─── Create SimplePeer instance ─────────────────────────────────────────────
   const createPeer = useCallback(
@@ -95,38 +92,51 @@ export function useWebRTC({ localStream, roomId, isInitiator }) {
        * - trickle=true  → sends ICE candidates as they are discovered (faster connection)
        * - stream         → attaches local media tracks to the peer connection
        */
-      console.log("===============");
-      console.log("partnerId:", partnerId);
-      console.log("initiator:", initiator);
-      console.log("localStream:", stream);
-      console.log("instanceof MediaStream:", stream instanceof MediaStream);
-
-      if (stream) {
-        console.log("tracks:", stream.getTracks());
-      }
-      console.log("===============");
-
       const peer = new SimplePeer({
         initiator,
         trickle: true,
         stream,
-        config: { iceServers: ICE_SERVERS },
+        config: { iceServers: iceServersRef.current },
       });
 
-
+      // ICE restart: a transient network change (e.g. wifi → cellular) can
+      // push the connection to 'failed' without the peer ever emitting
+      // 'close'. Without this, the only recovery path was a full page reload.
+      //
+      // simple-peer never wires up the native 'negotiationneeded' event (see
+      // its own source: "Other spec events, unused by this implementation:
+      // ... onnegotiationneeded"), so calling pc.restartIce() alone does
+      // nothing — nothing is listening for the renegotiation it schedules.
+      // peer.negotiate() is simple-peer's public method that actually calls
+      // createOffer()/emits the signal; restartIce() first makes that
+      // upcoming offer carry a fresh ICE ufrag/password.
+      let iceRestartAttempted = false;
       peer._pc.oniceconnectionstatechange = () => {
-    console.log(
-        "ICE State:",
-        peer._pc.iceConnectionState
-    );
-};
+        const state = peer._pc.iceConnectionState;
+        console.log('[WebRTC] ICE state:', state);
 
-peer._pc.onconnectionstatechange = () => {
-    console.log(
-        "Connection State:",
-        peer._pc.connectionState
-    );
-};
+        if (state === 'failed' && !iceRestartAttempted && !isDestroyedRef.current && !peer.destroyed) {
+          iceRestartAttempted = true;
+          console.warn('[WebRTC] ICE connection failed — attempting restart');
+          try {
+            if (initiator) {
+              if (typeof peer._pc.restartIce === 'function') {
+                peer._pc.restartIce();
+              }
+              peer.negotiate();
+            }
+            // Non-initiator side simply waits for the renegotiated offer.
+          } catch (err) {
+            console.error('[WebRTC] ICE restart failed:', err);
+          }
+        } else if (state === 'connected' || state === 'completed') {
+          iceRestartAttempted = false;
+        }
+      };
+
+      peer._pc.onconnectionstatechange = () => {
+        console.log('[WebRTC] Connection state:', peer._pc.connectionState);
+      };
 
       /**
        * 'signal' event fires when SimplePeer has SDP or ICE data to send.
@@ -145,24 +155,17 @@ peer._pc.onconnectionstatechange = () => {
        * From this point, audio/video flows directly P2P via WebRTC Data channels/SRTP.
        * Socket.io is no longer involved in media transport.
        */
-peer.on('stream', (remoteMediaStream) => {
-  console.log('[WebRTC] Remote stream received');
+      peer.on('stream', (remoteMediaStream) => {
+        console.log(
+          '[WebRTC] Remote stream received | video:',
+          remoteMediaStream.getVideoTracks().length,
+          '| audio:',
+          remoteMediaStream.getAudioTracks().length
+        );
 
-  console.log("VIDEO TRACKS:", remoteMediaStream.getVideoTracks());
-  console.log("AUDIO TRACKS:", remoteMediaStream.getAudioTracks());
-
-  remoteMediaStream.getTracks().forEach((track) => {
-    console.log({
-      kind: track.kind,
-      enabled: track.enabled,
-      muted: track.muted,
-      readyState: track.readyState,
-    });
-  });
-
-  setRemoteStream(remoteMediaStream);
-  setConnectionStatus(ConnectionStatus.CONNECTED);
-});
+        setRemoteStream(remoteMediaStream);
+        setConnectionStatus(ConnectionStatus.CONNECTED);
+      });
 
       peer.on('connect', () => {
         console.log('[WebRTC] Peer data channel connected');

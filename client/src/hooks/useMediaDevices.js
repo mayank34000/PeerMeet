@@ -12,6 +12,16 @@
  *   - Replace video track for screen sharing
  *   - Graceful error handling for permission denial and device unavailability
  *   - Clean stream teardown on unmount
+ *
+ * `stream` vs `micStream`:
+ *   `stream` is the VIDEO source for local preview + WebRTC — it switches to
+ *   the display stream while screen sharing (screen share has no audio
+ *   track: `getDisplayMedia({ audio: false })`).
+ *   `micStream` is ALWAYS the original camera+mic stream, completely
+ *   unaffected by screen sharing. Consumers that need the microphone
+ *   specifically (live transcription) MUST use `micStream`, not `stream` —
+ *   reading the mic track off `stream` would silently lose audio the moment
+ *   screen sharing starts, since `stream` no longer has an audio track then.
  */
 
 import { useState, useEffect, useCallback, useRef } from 'react';
@@ -41,6 +51,8 @@ function getFriendlyError(err) {
 
 export function useMediaDevices() {
   const [stream, setStream] = useState(null);
+  // Stable mic source — set once on acquire, never touched by screen share.
+  const [micStream, setMicStream] = useState(null);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState(null);
   const [isAudioEnabled, setIsAudioEnabled] = useState(true);
@@ -88,6 +100,7 @@ export function useMediaDevices() {
       streamRef.current = mediaStream;
       cameraStreamRef.current = mediaStream;
       setStream(mediaStream);
+      setMicStream(mediaStream);
       setIsAudioEnabled(true);
       setIsVideoEnabled(true);
     } catch (err) {
@@ -117,10 +130,14 @@ export function useMediaDevices() {
   }, [initializeMedia]);
 
   // ─── Toggle Audio (mute/unmute) ────────────────────────────────────────────
+  // Always operates on cameraStreamRef (the persistent mic source), NOT
+  // streamRef — during screen share, streamRef points at the display stream,
+  // which has no audio track at all, so muting against it would silently
+  // do nothing to the real microphone.
   const toggleAudio = useCallback(() => {
-    if (!streamRef.current) return;
+    if (!cameraStreamRef.current) return;
 
-    const audioTracks = streamRef.current.getAudioTracks();
+    const audioTracks = cameraStreamRef.current.getAudioTracks();
     audioTracks.forEach((track) => {
       track.enabled = !track.enabled;
     });
@@ -200,12 +217,14 @@ export function useMediaDevices() {
       cameraStreamRef.current.getTracks().forEach((track) => track.stop());
     }
     setStream(null);
+    setMicStream(null);
     streamRef.current = null;
     cameraStreamRef.current = null;
   }, []);
 
   return {
     stream,
+    micStream,
     isLoading,
     error,
     isAudioEnabled,
