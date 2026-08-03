@@ -54,6 +54,27 @@ export function useWebRTC({ localStream, roomId, isInitiator }) {
   const isDestroyedRef = useRef(false);
   const iceServersRef = useRef(FALLBACK_ICE_SERVERS);
 
+  // The signaling handlers below must never be re-registered just because the
+  // local stream changed identity (a second getUserMedia resolving, or screen
+  // sharing swapping the video source). 'ready'/'user-joined' are sent by the
+  // server exactly once, so a socket.off/socket.on gap while the partner is
+  // joining drops the handshake permanently — no peer, no offer, no remote
+  // media, on both sides. Reading the stream from a ref keeps the handlers
+  // stable while still always seeing the CURRENT stream.
+  const localStreamRef = useRef(null);
+  useEffect(() => {
+    localStreamRef.current = localStream;
+  }, [localStream]);
+
+  // 'ready'/'user-joined' can land before getUserMedia has resolved (the
+  // partner may already be waiting in the room). Park the request instead of
+  // dropping it, and build the peer as soon as the stream is available.
+  const pendingPeerRequestRef = useRef(null);
+  // Likewise, an offer/ICE candidate can arrive in the gap before the peer
+  // object exists. simple-peer cannot buffer those itself, so hold them here
+  // and replay them in arrival order once the peer is constructed.
+  const pendingSignalsRef = useRef([]);
+
   // ─── Fetch STUN/TURN servers from the server (credentials never ship in
   // client source) ─────────────────────────────────────────────────────────
   useEffect(() => {
@@ -190,6 +211,23 @@ export function useWebRTC({ localStream, roomId, isInitiator }) {
       peerRef.current = peer;
       setConnectionStatus(ConnectionStatus.CONNECTING);
 
+      // Replay anything that arrived before this peer existed (see
+      // pendingSignalsRef) so no offer or ICE candidate is lost to the race.
+      if (pendingSignalsRef.current.length) {
+        console.log(
+          `[WebRTC] Replaying ${pendingSignalsRef.current.length} buffered signal(s)`
+        );
+        const buffered = pendingSignalsRef.current;
+        pendingSignalsRef.current = [];
+        for (const bufferedSignal of buffered) {
+          try {
+            peer.signal(bufferedSignal);
+          } catch (err) {
+            console.error('[WebRTC] Error replaying buffered signal:', err);
+          }
+        }
+      }
+
       return peer;
     },
     []
@@ -197,7 +235,26 @@ export function useWebRTC({ localStream, roomId, isInitiator }) {
 
   // ─── Socket.io event listeners ──────────────────────────────────────────────
   useEffect(() => {
-    if (!localStream || !roomId) return;
+    if (!roomId) return;
+
+    /**
+     * Build the peer now if the local stream is ready, otherwise park the
+     * request until it is (see pendingPeerRequestRef).
+     */
+    const createPeerWhenStreamReady = (partnerId, initiator) => {
+      const stream = localStreamRef.current;
+
+      if (!stream) {
+        console.log(
+          '[WebRTC] Partner known but local stream not ready — deferring peer creation'
+        );
+        pendingPeerRequestRef.current = { partnerId, initiator };
+        return;
+      }
+
+      pendingPeerRequestRef.current = null;
+      createPeer(partnerId, initiator, stream);
+    };
 
     /**
      * INITIATOR PATH:
@@ -206,7 +263,7 @@ export function useWebRTC({ localStream, roomId, isInitiator }) {
      */
     const handleUserJoined = ({ callerId }) => {
       console.log('[Socket] user-joined → creating peer as initiator');
-      createPeer(callerId, true, localStream);
+      createPeerWhenStreamReady(callerId, true);
     };
 
     /**
@@ -216,7 +273,7 @@ export function useWebRTC({ localStream, roomId, isInitiator }) {
      */
     const handleReady = ({ initiatorId }) => {
       console.log('[Socket] ready → creating peer as receiver');
-      createPeer(initiatorId, false, localStream);
+      createPeerWhenStreamReady(initiatorId, false);
     };
 
     /**
@@ -228,13 +285,18 @@ export function useWebRTC({ localStream, roomId, isInitiator }) {
         `[Socket] return-signal from ${from} | type=${signal?.type || 'candidate'}`
       );
 
-      // Only process signals from our expected partner
-      if (peerRef.current && !peerRef.current.destroyed) {
-        try {
-          peerRef.current.signal(signal);
-        } catch (err) {
-          console.error('[WebRTC] Error processing signal:', err);
-        }
+      // The peer may not exist yet (offer/candidates can outrun peer
+      // construction while getUserMedia is still resolving). Buffer rather
+      // than drop — createPeer() replays these in order.
+      if (!peerRef.current || peerRef.current.destroyed) {
+        pendingSignalsRef.current.push(signal);
+        return;
+      }
+
+      try {
+        peerRef.current.signal(signal);
+      } catch (err) {
+        console.error('[WebRTC] Error processing signal:', err);
       }
     };
 
@@ -244,6 +306,10 @@ export function useWebRTC({ localStream, roomId, isInitiator }) {
      */
     const handleUserLeft = ({ socketId }) => {
       console.log('[Socket] user-left:', socketId);
+      // Drop anything queued for the departed partner so it can't be replayed
+      // into the next peer when someone new joins.
+      pendingPeerRequestRef.current = null;
+      pendingSignalsRef.current = [];
       if (!isDestroyedRef.current) {
         setConnectionStatus(ConnectionStatus.DISCONNECTED);
         setRemoteStream(null);
@@ -271,7 +337,21 @@ export function useWebRTC({ localStream, roomId, isInitiator }) {
       socket.off('return-signal', handleReturnSignal);
       socket.off('user-left', handleUserLeft);
     };
-  }, [localStream, roomId, isInitiator, createPeer]);
+    // Deliberately NOT keyed on localStream — see localStreamRef above.
+  }, [roomId, isInitiator, createPeer]);
+
+  // Build the peer as soon as the local stream lands, if the partner was
+  // already announced while getUserMedia was still in flight.
+  useEffect(() => {
+    if (!localStream) return;
+
+    const pending = pendingPeerRequestRef.current;
+    if (!pending) return;
+
+    console.log('[WebRTC] Local stream ready — creating deferred peer');
+    pendingPeerRequestRef.current = null;
+    createPeer(pending.partnerId, pending.initiator, localStream);
+  }, [localStream, createPeer]);
 
   // ─── Screen share track replacement ────────────────────────────────────────
   /**
@@ -299,6 +379,10 @@ export function useWebRTC({ localStream, roomId, isInitiator }) {
 
   // ─── Destroy peer (on leave) ────────────────────────────────────────────────
   const destroyPeer = useCallback(() => {
+    // Discard queued work from the old session so a reconnect's fresh peer
+    // never replays signals belonging to the previous connection.
+    pendingPeerRequestRef.current = null;
+    pendingSignalsRef.current = [];
     if (peerRef.current && !peerRef.current.destroyed) {
       isDestroyedRef.current = true;
       peerRef.current.destroy();

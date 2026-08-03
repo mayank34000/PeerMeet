@@ -57,6 +57,8 @@ const {
   startInterview,
   switchInterviewRoles,
   appendTranscriptLine,
+  appendTranscriptHistory,
+  getTranscriptHistory,
   mergeTracking,
   recordSuggestedFollowUps,
   recordSummarySignals,
@@ -461,21 +463,31 @@ const transcriptionManager = createDeepgramTranscriptionManager({
     io.to(payload.speakerId).emit('transcription:interim', payload);
   },
   onFinalTranscript: (payload) => {
-    // Existing behavior: broadcast the shared transcript to the whole room.
-    // Deliberately keeps the raw socket.id as speakerId — the client only
-    // ever compares it against its OWN live socket.id ("You" vs
-    // "Participant"), which is exactly what's live-accurate here.
-    io.to(payload.roomId).emit('transcription:final', payload);
+    // Resolve once: the speaker's STABLE participantId (not socket.id), so
+    // the client can correctly label "You" vs "Participant" even after a
+    // reconnect changes its own socket.id (which the raw speakerId does
+    // not survive).
+    const speakerParticipantId =
+      getParticipantIdForSocket(payload.roomId, payload.speakerId) || payload.speakerId;
+
+    const enrichedPayload = { ...payload, speakerParticipantId };
+
+    // Broadcast the shared transcript to the whole room in realtime.
+    io.to(payload.roomId).emit('transcription:final', enrichedPayload);
+
+    // Persist into the full-call history so a reconnecting or late-joining
+    // participant can resync the exact same transcript (see 'join-room').
+    appendTranscriptHistory(payload.roomId, {
+      id: payload.id,
+      speakerId: payload.speakerId,
+      speakerParticipantId,
+      text: payload.text,
+      timestamp: payload.timestamp,
+    });
 
     // Additive: buffer the line into interview state and schedule AI analysis.
-    // Stored using the speaker's STABLE participantId (not socket.id) so the
-    // buffer stays coherent with interview.roles across a reconnect — a
-    // participant's socket.id changes on reconnect, their participantId
-    // does not.
     const interview = getInterview(payload.roomId);
     if (interview && interview.started && !interview.ended) {
-      const speakerParticipantId =
-        getParticipantIdForSocket(payload.roomId, payload.speakerId) || payload.speakerId;
       appendTranscriptLine(payload.roomId, {
         speakerId: speakerParticipantId,
         text: payload.text,
@@ -564,6 +576,16 @@ io.on('connection', (socket) => {
 
     // Join the Socket.io room (for targeting)
     socket.join(roomId);
+
+    // Resync the live-transcript panel: a reconnecting participant's old
+    // socket.id is gone (their client-side transcript state is fresh/empty
+    // React state), and a late-joining second participant has never seen
+    // anything said before they joined. Either way, replay the room's full
+    // transcript history so both sides always converge on the same log.
+    const history = getTranscriptHistory(roomId);
+    if (history.length) {
+      socket.emit('transcription:history', { entries: history });
+    }
 
     if (result.reconnected) {
       // Tell this participant who the current partner is, exactly like a

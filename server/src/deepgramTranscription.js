@@ -5,6 +5,7 @@
  * Each socket gets its own independent Deepgram connection.
  */
 
+const { randomUUID } = require('crypto');
 const { createClient, LiveTranscriptionEvents } = require('@deepgram/sdk');
 
 const DEFAULT_LIVE_OPTIONS = {
@@ -111,6 +112,11 @@ function flushPending(state, socketId, onFinalTranscript) {
   if (confidence != null && confidence < MIN_FINAL_CONFIDENCE) return;
 
   onFinalTranscript({
+    // Unique per line so clients can dedupe (a Close-triggered reconnect can
+    // flush the same pending segments again if Deepgram redelivers before
+    // the drop) and correctly merge server-replayed history with lines
+    // already received live.
+    id: randomUUID(),
     speakerId: socketId,
     roomId: state.roomId,
     text,

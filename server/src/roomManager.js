@@ -37,7 +37,39 @@ function createRoom(roomId, participantId, socketId) {
     // ── Interview state (all AI/role data lives server-side) ──────────────
     // This block is additive; existing signaling logic ignores it.
     interview: createInitialInterviewState(),
+    // Full-call live-transcript history (id/speakerParticipantId/text/
+    // timestamp), independent of interview.transcriptBuffer (which is
+    // per-phase and wiped on every role switch). Lets a reconnecting or
+    // late-joining participant resync the SAME transcript everyone else
+    // already sees, instead of starting with a blank panel.
+    transcriptHistory: [],
   });
+}
+
+const MAX_TRANSCRIPT_HISTORY = 500;
+
+/**
+ * Append a line to the room's full-call transcript history (for resync),
+ * capping length so a long call doesn't grow this unboundedly.
+ * @param {string} roomId
+ * @param {{ id: string, speakerId: string, speakerParticipantId: string, text: string, timestamp: number }} line
+ */
+function appendTranscriptHistory(roomId, line) {
+  const room = rooms.get(roomId);
+  if (!room) return;
+  room.transcriptHistory.push(line);
+  if (room.transcriptHistory.length > MAX_TRANSCRIPT_HISTORY) {
+    room.transcriptHistory.splice(0, room.transcriptHistory.length - MAX_TRANSCRIPT_HISTORY);
+  }
+}
+
+/**
+ * Get the room's full-call transcript history, oldest first.
+ * @param {string} roomId
+ * @returns {Array}
+ */
+function getTranscriptHistory(roomId) {
+  return rooms.get(roomId)?.transcriptHistory || [];
 }
 
 /**
@@ -550,6 +582,8 @@ module.exports = {
   startInterview,
   switchInterviewRoles,
   appendTranscriptLine,
+  appendTranscriptHistory,
+  getTranscriptHistory,
   mergeTracking,
   recordSuggestedFollowUps,
   recordSummarySignals,

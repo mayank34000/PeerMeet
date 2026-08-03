@@ -91,6 +91,7 @@ function TranscriptPanel({
   interimTranscript,
   transcriptionError,
   isTranscribing,
+  participantId,
 }) {
   const hasTranscripts = finalTranscripts.length > 0 || interimTranscript;
 
@@ -124,9 +125,9 @@ function TranscriptPanel({
 
         <div className="max-h-36 overflow-y-auto space-y-2 pr-1">
           {finalTranscripts.map((item, index) => (
-            <p key={`${item.speakerId}-${item.timestamp}-${index}`} className="text-sm text-slate-200">
+            <p key={item.id || `${item.speakerId}-${item.timestamp}-${index}`} className="text-sm text-slate-200">
               <span className="font-semibold text-violet-300">
-                {item.speakerId === socket.id ? 'You' : 'Participant'}:
+                {item.speakerParticipantId === participantId ? 'You' : 'Participant'}:
               </span>{' '}
               {item.text}
             </p>
@@ -238,6 +239,7 @@ function MeetingRoom() {
   } = useDeepgramTranscription({
     micStream,
     roomId,
+    participantId,
     isAudioEnabled,
     isEnabled: Boolean(micStream && canTranscribe && !roomError),
   });
@@ -633,6 +635,7 @@ function MeetingRoom() {
           interimTranscript={interimTranscript}
           transcriptionError={transcriptionError}
           isTranscribing={isTranscribing}
+          participantId={participantId}
         />
 
         {!mediaLoading && (

@@ -30,9 +30,24 @@ function getSupportedMimeType() {
   return candidates.find((type) => MediaRecorder.isTypeSupported(type)) || '';
 }
 
+// Insert `entry` into `list` (already sorted by timestamp) keeping order,
+// or skip it entirely if its `id` is already present. Cross-speaker lines
+// arrive independently (each participant has their own Deepgram connection
+// with its own jitter), so arrival order at this client does not always
+// match chronological order — sort-on-insert keeps the panel consistent
+// for both participants regardless of network timing.
+function insertSorted(list, entry) {
+  if (list.some((existing) => existing.id === entry.id)) return list;
+
+  const next = [...list, entry];
+  next.sort((a, b) => a.timestamp - b.timestamp);
+  return next;
+}
+
 export function useDeepgramTranscription({
   micStream,
   roomId,
+  participantId,
   isAudioEnabled,
   isEnabled = true,
 }) {
@@ -156,9 +171,20 @@ export function useDeepgramTranscription({
     };
 
     const handleFinalTranscript = (payload) => {
-      setFinalTranscripts((current) => [...current, payload]);
+      setFinalTranscripts((current) => insertSorted(current, payload));
       setInterimTranscript((current) =>
-        payload.speakerId === socket.id ? '' : current
+        payload.speakerParticipantId === participantId ? '' : current
+      );
+    };
+
+    // Resync path for a reconnect or late join: the server replays the
+    // room's full transcript history. Merge (not replace) so any lines
+    // already received live in this session aren't dropped, and dedupe by
+    // id so replayed lines don't double up with ones already present.
+    const handleHistory = ({ entries }) => {
+      if (!Array.isArray(entries) || !entries.length) return;
+      setFinalTranscripts((current) =>
+        entries.reduce((list, entry) => insertSorted(list, entry), current)
       );
     };
 
@@ -176,16 +202,18 @@ export function useDeepgramTranscription({
 
     socket.on('transcription:interim', handleInterimTranscript);
     socket.on('transcription:final', handleFinalTranscript);
+    socket.on('transcription:history', handleHistory);
     socket.on('transcription:error', handleTranscriptionError);
     socket.on('transcription:recovered', handleRecovered);
 
     return () => {
       socket.off('transcription:interim', handleInterimTranscript);
       socket.off('transcription:final', handleFinalTranscript);
+      socket.off('transcription:history', handleHistory);
       socket.off('transcription:error', handleTranscriptionError);
       socket.off('transcription:recovered', handleRecovered);
     };
-  }, []);
+  }, [participantId]);
 
   useEffect(() => {
     const handleTrackEnded = () => {

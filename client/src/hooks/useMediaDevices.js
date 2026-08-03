@@ -64,7 +64,7 @@ export function useMediaDevices() {
   const streamRef = useRef(null);
 
   // ─── Acquire media ─────────────────────────────────────────────────────────
-  const initializeMedia = useCallback(async () => {
+  const initializeMedia = useCallback(async (cancelled) => {
     setIsLoading(true);
     setError(null);
 
@@ -97,6 +97,14 @@ export function useMediaDevices() {
         }
       }
 
+      // This acquisition was superseded (or the component unmounted) while
+      // getUserMedia was in flight — release the device instead of leaking a
+      // second live camera/mic handle and publishing a stream nobody owns.
+      if (cancelled?.current) {
+        mediaStream.getTracks().forEach((track) => track.stop());
+        return;
+      }
+
       streamRef.current = mediaStream;
       cameraStreamRef.current = mediaStream;
       setStream(mediaStream);
@@ -104,18 +112,34 @@ export function useMediaDevices() {
       setIsAudioEnabled(true);
       setIsVideoEnabled(true);
     } catch (err) {
+      if (cancelled?.current) return;
       console.error('[Media] Error acquiring media:', err);
       setError(getFriendlyError(err));
     } finally {
-      setIsLoading(false);
+      if (!cancelled?.current) {
+        setIsLoading(false);
+      }
     }
   }, []);
 
   // Initialize on mount
   useEffect(() => {
-    initializeMedia();
+    // getUserMedia is async, so on a fast unmount/remount (React StrictMode
+    // in development, or any re-run of this effect) the cleanup below fires
+    // while the request is still pending — at which point streamRef.current
+    // is still null and there is nothing for it to stop. The camera then
+    // gets opened a second time and the first stream is orphaned: its tracks
+    // stay live forever (device stays held) and `stream` changes identity an
+    // extra time, which churns every consumer keyed on it. Handing
+    // initializeMedia a cancellation flag lets a superseded acquisition stop
+    // its own tracks the moment it resolves.
+    const cancelled = { current: false };
+
+    initializeMedia(cancelled);
 
     return () => {
+      cancelled.current = true;
+
       // Cleanup: stop all tracks when component unmounts
       if (streamRef.current) {
         streamRef.current.getTracks().forEach((track) => track.stop());
@@ -128,6 +152,10 @@ export function useMediaDevices() {
       }
     };
   }, [initializeMedia]);
+
+  // Wrapper so the "Try Again" button's click event is never mistaken for the
+  // internal cancellation token that initializeMedia takes.
+  const retryMedia = useCallback(() => initializeMedia(), [initializeMedia]);
 
   // ─── Toggle Audio (mute/unmute) ────────────────────────────────────────────
   // Always operates on cameraStreamRef (the persistent mic source), NOT
@@ -235,6 +263,6 @@ export function useMediaDevices() {
     startScreenShare,
     stopScreenShare,
     stopStream,
-    retry: initializeMedia,
+    retry: retryMedia,
   };
 }

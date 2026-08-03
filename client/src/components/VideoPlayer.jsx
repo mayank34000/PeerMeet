@@ -40,17 +40,49 @@ function VideoPlayer({
     const videoEl = videoRef.current;
     if (!videoEl) return;
 
-    if (stream) {
-      videoEl.srcObject = stream;
-      videoEl.play().catch((err) => {
-        // Autoplay may be blocked; handled gracefully
-        if (err.name !== 'AbortError') {
-          console.warn('[VideoPlayer] Autoplay prevented:', err.message);
-        }
-      });
-    } else {
+    if (!stream) {
       videoEl.srcObject = null;
+      return;
     }
+
+    videoEl.srcObject = stream;
+
+    // Browsers block autoplay of unmuted media without a prior user gesture
+    // on the page (Chrome's autoplay policy). Muted local previews always
+    // autoplay fine, but an unmuted remote <video> can have its play() call
+    // silently rejected (NotAllowedError) — srcObject is attached so
+    // everything LOOKS connected, but no frame ever renders and no audio
+    // ever plays. Retry once on the next user interaction anywhere on the
+    // page (click/keydown/touch already happen naturally — joining a call,
+    // toggling mic/camera, etc.).
+    let retryListenersAttached = false;
+    const attemptPlay = () => videoEl.play().catch((err) => err);
+
+    const cleanupRetryListeners = () => {
+      if (!retryListenersAttached) return;
+      window.removeEventListener('click', retryPlay);
+      window.removeEventListener('keydown', retryPlay);
+      window.removeEventListener('touchstart', retryPlay);
+      retryListenersAttached = false;
+    };
+
+    function retryPlay() {
+      cleanupRetryListeners();
+      attemptPlay();
+    }
+
+    attemptPlay().then((err) => {
+      if (!err) return;
+      if (err.name === 'AbortError') return;
+
+      console.warn('[VideoPlayer] Autoplay prevented, will retry on next user interaction:', err.message);
+      retryListenersAttached = true;
+      window.addEventListener('click', retryPlay, { once: true });
+      window.addEventListener('keydown', retryPlay, { once: true });
+      window.addEventListener('touchstart', retryPlay, { once: true });
+    });
+
+    return cleanupRetryListeners;
   }, [stream]);
 
   // ─── Fullscreen toggle ─────────────────────────────────────────────────────
