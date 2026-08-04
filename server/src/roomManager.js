@@ -476,9 +476,11 @@ function getParticipantIdForSocket(roomId, socketId) {
  * @param {string} roomId
  * @param {string} participantId
  * @param {string} socketId
- * @returns {{ success: boolean, reconnected?: boolean, partnerId?: string|null, partnerParticipantId?: string|null, isFull?: boolean, notFound?: boolean }}
+ * @param {(socketId: string) => boolean} [isSocketAlive] - liveness probe used
+ *   to tell a genuine reconnect apart from a duplicate browser tab (below)
+ * @returns {{ success: boolean, reconnected?: boolean, partnerId?: string|null, partnerParticipantId?: string|null, isFull?: boolean, notFound?: boolean, duplicateSession?: boolean }}
  */
-function joinRoom(roomId, participantId, socketId) {
+function joinRoom(roomId, participantId, socketId, isSocketAlive) {
   const room = rooms.get(roomId);
 
   if (!room) {
@@ -487,6 +489,26 @@ function joinRoom(roomId, participantId, socketId) {
 
   const existing = room.participants.find((p) => p.participantId === participantId);
   if (existing) {
+    // A slot whose socket is STILL LIVE is not a reconnect — it's a second
+    // browser tab that inherited this room's participantId from
+    // sessionStorage (browsers copy sessionStorage into a duplicated tab, and
+    // into one opened via a target=_blank link). Treating that as a reconnect
+    // silently re-pointed this slot at the new tab, which left `partnerId`
+    // null — so the server emitted 'ready' with initiatorId: null, no SDP
+    // offer was ever created, and NEITHER participant ever got remote video.
+    //
+    // The liveness probe is what keeps a real page refresh working: there the
+    // old socket is already gone, so this falls through to the reconnect path
+    // below even if the 'disconnect' event has not been processed yet.
+    if (
+      existing.socketId &&
+      existing.socketId !== socketId &&
+      typeof isSocketAlive === 'function' &&
+      isSocketAlive(existing.socketId)
+    ) {
+      return { success: false, duplicateSession: true };
+    }
+
     existing.socketId = socketId;
     const partner = room.participants.find((p) => p.participantId !== participantId) || null;
     return {

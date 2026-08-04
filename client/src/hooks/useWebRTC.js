@@ -107,6 +107,25 @@ export function useWebRTC({ localStream, roomId, isInitiator }) {
       isDestroyedRef.current = false;
       partnerSocketIdRef.current = partnerId;
 
+      // Surfaces two silent-failure modes that otherwise only show up as a
+      // black remote tile: sending a peer with no video track, and building
+      // the connection before the server's TURN list arrived (STUN-only ICE
+      // cannot traverse a symmetric NAT, so the call can never connect).
+      console.log(
+        '[WebRTC] ✔ Local tracks attached | video:',
+        stream?.getVideoTracks().length ?? 0,
+        '| audio:',
+        stream?.getAudioTracks().length ?? 0
+      );
+      const hasTurn = iceServersRef.current.some((s) =>
+        String(s.urls).startsWith('turn')
+      );
+      if (!hasTurn) {
+        console.warn(
+          '[WebRTC] No TURN server in ICE config — this call can only connect on the same network'
+        );
+      }
+
       /**
        * SimplePeer wraps RTCPeerConnection.
        * - initiator=true → automatically generates an SDP offer
@@ -120,25 +139,56 @@ export function useWebRTC({ localStream, roomId, isInitiator }) {
         config: { iceServers: iceServersRef.current },
       });
 
-      // ICE restart: a transient network change (e.g. wifi → cellular) can
-      // push the connection to 'failed' without the peer ever emitting
-      // 'close'. Without this, the only recovery path was a full page reload.
+      // These MUST use addEventListener — NEVER `peer._pc.onX = ...`.
       //
-      // simple-peer never wires up the native 'negotiationneeded' event (see
-      // its own source: "Other spec events, unused by this implementation:
-      // ... onnegotiationneeded"), so calling pc.restartIce() alone does
-      // nothing — nothing is listening for the renegotiation it schedules.
-      // peer.negotiate() is simple-peer's public method that actually calls
-      // createOffer()/emits the signal; restartIce() first makes that
-      // upcoming offer carry a fresh ICE ufrag/password.
+      // simple-peer installs its own `oniceconnectionstatechange` and
+      // `onconnectionstatechange` in its constructor, and a direct property
+      // assignment REPLACES them. Those handlers are the only thing that
+      // surfaces a dead connection: they call destroy() with
+      // ERR_ICE_CONNECTION_FAILURE / ERR_CONNECTION_FAILURE, which is what
+      // fires the peer.on('error') and peer.on('close') handlers below. They
+      // are also what sets simple-peer's internal _pcReady, so clobbering
+      // them can leave the 'connect' (data channel) event hanging.
+      //
+      // With them clobbered, a call whose media path never established was
+      // COMPLETELY silent: no error, no close, no status change — the UI sat
+      // on a stale "Connected" with a permanently black remote tile.
       let iceRestartAttempted = false;
-      peer._pc.oniceconnectionstatechange = () => {
+      peer._pc.addEventListener('iceconnectionstatechange', () => {
         const state = peer._pc.iceConnectionState;
-        console.log('[WebRTC] ICE state:', state);
+        console.log('[WebRTC] ✔ ICE state:', state);
 
-        if (state === 'failed' && !iceRestartAttempted && !isDestroyedRef.current && !peer.destroyed) {
+        if (state === 'connected' || state === 'completed') {
+          iceRestartAttempted = false;
+          // Media only actually flows once ICE has a working candidate pair —
+          // this, not ontrack, is the real "connected" moment.
+          if (!isDestroyedRef.current) {
+            setConnectionStatus(ConnectionStatus.CONNECTED);
+          }
+          return;
+        }
+
+        // Restart from 'disconnected' — the TRANSIENT state (e.g. a brief
+        // network change) — not from 'failed'. simple-peer destroys the peer
+        // outright on 'failed', so a restart attempted there would always
+        // throw "cannot negotiate after peer is destroyed"; letting 'failed'
+        // through to simple-peer is what gives the user a real error instead
+        // of a silent black tile.
+        //
+        // simple-peer never wires up the native 'negotiationneeded' event, so
+        // calling pc.restartIce() alone does nothing — nothing is listening
+        // for the renegotiation it schedules. peer.negotiate() is
+        // simple-peer's public method that actually calls createOffer()/emits
+        // the signal; restartIce() first makes that upcoming offer carry a
+        // fresh ICE ufrag/password.
+        if (
+          state === 'disconnected' &&
+          !iceRestartAttempted &&
+          !isDestroyedRef.current &&
+          !peer.destroyed
+        ) {
           iceRestartAttempted = true;
-          console.warn('[WebRTC] ICE connection failed — attempting restart');
+          console.warn('[WebRTC] ICE disconnected — attempting restart');
           try {
             if (initiator) {
               if (typeof peer._pc.restartIce === 'function') {
@@ -150,14 +200,16 @@ export function useWebRTC({ localStream, roomId, isInitiator }) {
           } catch (err) {
             console.error('[WebRTC] ICE restart failed:', err);
           }
-        } else if (state === 'connected' || state === 'completed') {
-          iceRestartAttempted = false;
         }
-      };
+      });
 
-      peer._pc.onconnectionstatechange = () => {
-        console.log('[WebRTC] Connection state:', peer._pc.connectionState);
-      };
+      peer._pc.addEventListener('connectionstatechange', () => {
+        const state = peer._pc.connectionState;
+        console.log('[WebRTC] ✔ Connection state:', state);
+        if (state === 'connected' && !isDestroyedRef.current) {
+          setConnectionStatus(ConnectionStatus.CONNECTED);
+        }
+      });
 
       /**
        * 'signal' event fires when SimplePeer has SDP or ICE data to send.
@@ -178,18 +230,32 @@ export function useWebRTC({ localStream, roomId, isInitiator }) {
        */
       peer.on('stream', (remoteMediaStream) => {
         console.log(
-          '[WebRTC] Remote stream received | video:',
+          '[WebRTC] ✔ Remote track received | video:',
           remoteMediaStream.getVideoTracks().length,
           '| audio:',
           remoteMediaStream.getAudioTracks().length
         );
 
         setRemoteStream(remoteMediaStream);
-        setConnectionStatus(ConnectionStatus.CONNECTED);
+
+        // Deliberately NOT setting CONNECTED here. This event comes from
+        // ontrack, which fires the moment the remote description is applied —
+        // BEFORE ICE has checked a single candidate pair (verified: ontrack
+        // fires while iceConnectionState is still 'new'). Marking CONNECTED
+        // here is exactly what made a call whose media never flowed still
+        // report "Connected" while the remote tile stayed black forever.
+        // CONNECTED is now driven by the ICE/connection state listeners above.
       });
 
       peer.on('connect', () => {
-        console.log('[WebRTC] Peer data channel connected');
+        console.log('[WebRTC] ✔ Peer data channel connected');
+        // Third, independent confirmation that the transport is really up
+        // (simple-peer only fires this once both ICE and the data channel are
+        // ready), so the status can't get stuck on "Connecting" if a browser
+        // reports its state-change events differently.
+        if (!isDestroyedRef.current) {
+          setConnectionStatus(ConnectionStatus.CONNECTED);
+        }
       });
 
       peer.on('error', (err) => {

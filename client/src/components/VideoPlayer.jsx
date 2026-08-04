@@ -47,6 +47,17 @@ function VideoPlayer({
 
     videoEl.srcObject = stream;
 
+    // Pinpoints where a black tile actually breaks: a stream that arrived but
+    // carries no video track, versus one that renders no frames because no
+    // media is flowing over the connection (track present but `muted`).
+    const videoTrack = stream.getVideoTracks()[0];
+    console.log(
+      `[VideoPlayer] ✔ Stream attached (${label}) | video tracks:`,
+      stream.getVideoTracks().length,
+      '| track muted:',
+      videoTrack ? videoTrack.muted : 'n/a'
+    );
+
     // Browsers block autoplay of unmuted media without a prior user gesture
     // on the page (Chrome's autoplay policy). Muted local previews always
     // autoplay fine, but an unmuted remote <video> can have its play() call
@@ -72,7 +83,10 @@ function VideoPlayer({
     }
 
     attemptPlay().then((err) => {
-      if (!err) return;
+      if (!err) {
+        console.log(`[VideoPlayer] ✔ Video playing (${label})`);
+        return;
+      }
       if (err.name === 'AbortError') return;
 
       console.warn('[VideoPlayer] Autoplay prevented, will retry on next user interaction:', err.message);

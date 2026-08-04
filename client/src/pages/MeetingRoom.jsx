@@ -324,7 +324,16 @@ function MeetingRoom() {
       addToast('Participant has left the meeting.', 'warning', 5000);
     };
 
-    const handleRoomFull = () => {
+    const handleRoomFull = ({ reason } = {}) => {
+      // A duplicate tab (sessionStorage is copied into duplicated/target=_blank
+      // tabs, so it carries the same participantId) is rejected rather than
+      // silently stealing the original tab's slot — see roomManager.joinRoom.
+      if (reason === 'duplicate-session') {
+        setRoomError('duplicate');
+        setCanTranscribe(false);
+        addToast('This meeting is already open in another tab.', 'error', 0);
+        return;
+      }
       setRoomError('full');
       setCanTranscribe(false);
       addToast('This room is full (max 2 participants).', 'error', 0);
@@ -484,6 +493,8 @@ function MeetingRoom() {
     const msg =
       roomError === 'full'
         ? 'This room is full. A maximum of 2 participants are allowed per meeting.'
+        : roomError === 'duplicate'
+        ? 'This meeting is already open in another tab of this browser. Switch to that tab, or use a different browser or a private window to join as the second participant.'
         : 'Meeting room not found. The ID may be incorrect or the room may have expired.';
 
     return (
@@ -493,7 +504,7 @@ function MeetingRoom() {
           <div className="glass-strong rounded-3xl p-8 md:p-12 max-w-md w-full">
             <ErrorMessage
               message={msg}
-              type={roomError === 'full' ? 'warning' : 'error'}
+              type={roomError === 'full' || roomError === 'duplicate' ? 'warning' : 'error'}
             />
           </div>
         </div>

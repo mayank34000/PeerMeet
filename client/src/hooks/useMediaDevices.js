@@ -105,6 +105,13 @@ export function useMediaDevices() {
         return;
       }
 
+      console.log(
+        '[Media] ✔ getUserMedia success | video:',
+        mediaStream.getVideoTracks().length,
+        '| audio:',
+        mediaStream.getAudioTracks().length
+      );
+
       streamRef.current = mediaStream;
       cameraStreamRef.current = mediaStream;
       setStream(mediaStream);

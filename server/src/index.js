@@ -562,10 +562,23 @@ io.on('connection', (socket) => {
       return;
     }
 
-    const result = joinRoom(roomId, participantId, socket.id);
+    // The liveness probe lets joinRoom tell a genuine reconnect (old socket
+    // already gone) apart from a duplicate tab that inherited this room's
+    // participantId via sessionStorage (old socket still connected).
+    const result = joinRoom(roomId, participantId, socket.id, (id) =>
+      io.sockets.sockets.has(id)
+    );
 
     if (result.notFound) {
       socket.emit('room-not-found', { roomId });
+      return;
+    }
+
+    if (result.duplicateSession) {
+      console.log(
+        `[Room] Rejecting duplicate session | roomId=${roomId} | participantId=${participantId} | socketId=${socket.id}`
+      );
+      socket.emit('room-full', { roomId, reason: 'duplicate-session' });
       return;
     }
 
