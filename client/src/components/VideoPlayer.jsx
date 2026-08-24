@@ -17,6 +17,7 @@ import React, { useEffect, useRef, useState, useCallback } from 'react';
 import { HiMicrophone } from 'react-icons/hi2';
 import { HiSpeakerXMark } from 'react-icons/hi2';
 import { MdVideocam, MdVideocamOff, MdFullscreen, MdFullscreenExit } from 'react-icons/md';
+import { debugLog } from '../utils/debugLog.js';
 
 
 function VideoPlayer({
@@ -51,7 +52,7 @@ function VideoPlayer({
     // carries no video track, versus one that renders no frames because no
     // media is flowing over the connection (track present but `muted`).
     const videoTrack = stream.getVideoTracks()[0];
-    console.log(
+    debugLog(
       `[VideoPlayer] ✔ Stream attached (${label}) | video tracks:`,
       stream.getVideoTracks().length,
       '| track muted:',
@@ -84,7 +85,7 @@ function VideoPlayer({
 
     attemptPlay().then((err) => {
       if (!err) {
-        console.log(`[VideoPlayer] ✔ Video playing (${label})`);
+        debugLog(`[VideoPlayer] ✔ Video playing (${label})`);
         return;
       }
       if (err.name === 'AbortError') return;

@@ -59,9 +59,10 @@ function InterviewSetup({ onSubmit, onSkip }) {
         </p>
 
         {/* Domain */}
-        <label className="block text-sm font-medium text-slate-300 mb-2">Domain</label>
+        <label htmlFor="interview-domain" className="block text-sm font-medium text-slate-300 mb-2">Domain</label>
         <div className="flex gap-2 mb-2">
           <select
+            id="interview-domain"
             value={domain}
             onChange={(e) => setDomain(e.target.value)}
             disabled={useCustom}
@@ -91,8 +92,8 @@ function InterviewSetup({ onSubmit, onSkip }) {
         )}
 
         {/* Difficulty */}
-        <label className="block text-sm font-medium text-slate-300 mb-2">Difficulty</label>
-        <div className="grid grid-cols-4 gap-2 mb-4">
+        <label id="interview-difficulty-label" className="block text-sm font-medium text-slate-300 mb-2">Difficulty</label>
+        <div role="group" aria-labelledby="interview-difficulty-label" className="grid grid-cols-4 gap-2 mb-4">
           {DIFFICULTIES.map((d) => (
             <button
               key={d}
@@ -109,8 +110,8 @@ function InterviewSetup({ onSubmit, onSkip }) {
         </div>
 
         {/* Experience */}
-        <label className="block text-sm font-medium text-slate-300 mb-2">Candidate Experience</label>
-        <div className="grid grid-cols-4 gap-2 mb-4">
+        <label id="interview-experience-label" className="block text-sm font-medium text-slate-300 mb-2">Candidate Experience</label>
+        <div role="group" aria-labelledby="interview-experience-label" className="grid grid-cols-4 gap-2 mb-4">
           {EXPERIENCES.map((e) => (
             <button
               key={e}
@@ -127,8 +128,8 @@ function InterviewSetup({ onSubmit, onSkip }) {
         </div>
 
         {/* Duration */}
-        <label className="block text-sm font-medium text-slate-300 mb-2">Duration (minutes)</label>
-        <div className="grid grid-cols-4 gap-2 mb-4">
+        <label id="interview-duration-label" className="block text-sm font-medium text-slate-300 mb-2">Duration (minutes)</label>
+        <div role="group" aria-labelledby="interview-duration-label" className="grid grid-cols-4 gap-2 mb-4">
           {DURATIONS.map((d) => (
             <button
               key={d}
@@ -145,8 +146,8 @@ function InterviewSetup({ onSubmit, onSkip }) {
         </div>
 
         {/* Who starts */}
-        <label className="block text-sm font-medium text-slate-300 mb-2">Who starts first?</label>
-        <div className="grid grid-cols-2 gap-2 mb-6">
+        <label id="interview-who-starts-label" className="block text-sm font-medium text-slate-300 mb-2">Who starts first?</label>
+        <div role="group" aria-labelledby="interview-who-starts-label" className="grid grid-cols-2 gap-2 mb-6">
           {[
             { key: 'interviewer', label: 'Interviewer' },
             { key: 'candidate', label: 'Candidate' },

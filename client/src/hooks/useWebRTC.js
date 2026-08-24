@@ -27,6 +27,7 @@ import SimplePeerLib from 'simple-peer';
 // Grabbing .default ensures we always get the actual constructor.
 const SimplePeer = SimplePeerLib.default ?? SimplePeerLib;
 import socket from '../socket.js';
+import { debugLog } from '../utils/debugLog.js';
 
 /** Connection status enum */
 export const ConnectionStatus = {
@@ -42,6 +43,33 @@ export const ConnectionStatus = {
 // the real (TURN-included) list is fetched from the server below, since
 // TURN credentials must never live in client source.
 const FALLBACK_ICE_SERVERS = [{ urls: 'stun:stun.l.google.com:19302' }];
+
+/**
+ * Dump the ICE candidate types both sides gathered after a failed connection.
+ * Without this, an ICE failure gives no clue as to WHY: the console only says
+ * "failed", and the candidate types are the piece of evidence that separates
+ * "TURN never allocated" from "TURN worked but the path was still blocked".
+ */
+async function logIceFailureDiagnostics(pc) {
+  try {
+    const stats = await pc.getStats();
+    const local = new Set();
+    const remote = new Set();
+    stats.forEach((report) => {
+      if (report.type === 'local-candidate' && report.candidateType) local.add(report.candidateType);
+      if (report.type === 'remote-candidate' && report.candidateType) remote.add(report.candidateType);
+    });
+
+    console.error(
+      '[WebRTC] ✖ ICE FAILED — no working path between the peers.',
+      '\n  local candidate types :', [...local].join(', ') || '(none)',
+      '\n  remote candidate types:', [...remote].join(', ') || '(none)',
+      '\n  If "relay" is missing, the TURN server did not allocate for that side.'
+    );
+  } catch (err) {
+    console.error('[WebRTC] ✖ ICE FAILED (could not read candidate stats):', err.message);
+  }
+}
 
 export function useWebRTC({ localStream, roomId, isInitiator }) {
   const [remoteStream, setRemoteStream] = useState(null);
@@ -75,27 +103,17 @@ export function useWebRTC({ localStream, roomId, isInitiator }) {
   // and replay them in arrival order once the peer is constructed.
   const pendingSignalsRef = useRef([]);
 
-  // ─── Fetch STUN/TURN servers from the server (credentials never ship in
-  // client source) ─────────────────────────────────────────────────────────
-  useEffect(() => {
-    const handleIceServers = ({ iceServers } = {}) => {
-      if (Array.isArray(iceServers) && iceServers.length) {
-        iceServersRef.current = iceServers;
-      }
-    };
-
-    socket.on('ice-servers:response', handleIceServers);
-    socket.emit('ice-servers:request');
-
-    return () => {
-      socket.off('ice-servers:response', handleIceServers);
-    };
-  }, []);
+  // A peer built before the server's TURN list arrives gets ICE-gathered with
+  // the STUN-only fallback, and STUN alone cannot traverse a symmetric NAT —
+  // the call then fails with no recoverable path. An RTCPeerConnection's ICE
+  // servers cannot be changed after construction, so this must be known
+  // BEFORE the peer is created, not patched afterwards.
+  const iceServersReadyRef = useRef(false);
 
   // ─── Create SimplePeer instance ─────────────────────────────────────────────
   const createPeer = useCallback(
     (partnerId, initiator, stream) => {
-      console.log(
+      debugLog(
         `[WebRTC] Creating peer | initiator=${initiator} | partner=${partnerId}`
       );
 
@@ -111,7 +129,7 @@ export function useWebRTC({ localStream, roomId, isInitiator }) {
       // black remote tile: sending a peer with no video track, and building
       // the connection before the server's TURN list arrived (STUN-only ICE
       // cannot traverse a symmetric NAT, so the call can never connect).
-      console.log(
+      debugLog(
         '[WebRTC] ✔ Local tracks attached | video:',
         stream?.getVideoTracks().length ?? 0,
         '| audio:',
@@ -156,7 +174,7 @@ export function useWebRTC({ localStream, roomId, isInitiator }) {
       let iceRestartAttempted = false;
       peer._pc.addEventListener('iceconnectionstatechange', () => {
         const state = peer._pc.iceConnectionState;
-        console.log('[WebRTC] ✔ ICE state:', state);
+        debugLog('[WebRTC] ✔ ICE state:', state);
 
         if (state === 'connected' || state === 'completed') {
           iceRestartAttempted = false;
@@ -166,6 +184,15 @@ export function useWebRTC({ localStream, roomId, isInitiator }) {
             setConnectionStatus(ConnectionStatus.CONNECTED);
           }
           return;
+        }
+
+        // 'failed' is terminal (simple-peer tears the peer down). Report WHICH
+        // candidate types each side managed to gather, because that is the one
+        // fact that distinguishes the possible causes: no 'relay' locally means
+        // TURN did not allocate for us; relay on both sides yet still failing
+        // points at the network blocking the relayed path.
+        if (state === 'failed') {
+          logIceFailureDiagnostics(peer._pc);
         }
 
         // Restart from 'disconnected' — the TRANSIENT state (e.g. a brief
@@ -205,7 +232,7 @@ export function useWebRTC({ localStream, roomId, isInitiator }) {
 
       peer._pc.addEventListener('connectionstatechange', () => {
         const state = peer._pc.connectionState;
-        console.log('[WebRTC] ✔ Connection state:', state);
+        debugLog('[WebRTC] ✔ Connection state:', state);
         if (state === 'connected' && !isDestroyedRef.current) {
           setConnectionStatus(ConnectionStatus.CONNECTED);
         }
@@ -217,7 +244,7 @@ export function useWebRTC({ localStream, roomId, isInitiator }) {
        * THIS IS THE ONLY TIME Socket.io IS INVOLVED — just signaling data.
        */
       peer.on('signal', (signalData) => {
-        console.log(
+        debugLog(
           `[WebRTC] Sending signal to ${partnerId} | type=${signalData.type || 'candidate'}`
         );
         socket.emit('signal', { signal: signalData, to: partnerId });
@@ -229,7 +256,7 @@ export function useWebRTC({ localStream, roomId, isInitiator }) {
        * Socket.io is no longer involved in media transport.
        */
       peer.on('stream', (remoteMediaStream) => {
-        console.log(
+        debugLog(
           '[WebRTC] ✔ Remote track received | video:',
           remoteMediaStream.getVideoTracks().length,
           '| audio:',
@@ -248,7 +275,7 @@ export function useWebRTC({ localStream, roomId, isInitiator }) {
       });
 
       peer.on('connect', () => {
-        console.log('[WebRTC] ✔ Peer data channel connected');
+        debugLog('[WebRTC] ✔ Peer data channel connected');
         // Third, independent confirmation that the transport is really up
         // (simple-peer only fires this once both ICE and the data channel are
         // ready), so the status can't get stuck on "Connecting" if a browser
@@ -267,7 +294,7 @@ export function useWebRTC({ localStream, roomId, isInitiator }) {
       });
 
       peer.on('close', () => {
-        console.log('[WebRTC] Peer connection closed');
+        debugLog('[WebRTC] Peer connection closed');
         if (!isDestroyedRef.current) {
           setConnectionStatus(ConnectionStatus.DISCONNECTED);
           setRemoteStream(null);
@@ -280,7 +307,7 @@ export function useWebRTC({ localStream, roomId, isInitiator }) {
       // Replay anything that arrived before this peer existed (see
       // pendingSignalsRef) so no offer or ICE candidate is lost to the race.
       if (pendingSignalsRef.current.length) {
-        console.log(
+        debugLog(
           `[WebRTC] Replaying ${pendingSignalsRef.current.length} buffered signal(s)`
         );
         const buffered = pendingSignalsRef.current;
@@ -299,20 +326,68 @@ export function useWebRTC({ localStream, roomId, isInitiator }) {
     []
   );
 
+  /**
+   * Build a parked peer once BOTH prerequisites are in: the local stream and
+   * the ICE server list. Called again whenever either one lands.
+   */
+  const flushPendingPeer = useCallback(() => {
+    const pending = pendingPeerRequestRef.current;
+    if (!pending) return;
+    if (!localStreamRef.current || !iceServersReadyRef.current) return;
+
+    pendingPeerRequestRef.current = null;
+    createPeer(pending.partnerId, pending.initiator, localStreamRef.current);
+  }, [createPeer]);
+
+  // ─── Fetch STUN/TURN servers from the server (credentials never ship in
+  // client source) ─────────────────────────────────────────────────────────
+  useEffect(() => {
+    const handleIceServers = ({ iceServers } = {}) => {
+      if (Array.isArray(iceServers) && iceServers.length) {
+        iceServersRef.current = iceServers;
+      }
+      iceServersReadyRef.current = true;
+      flushPendingPeer();
+    };
+
+    socket.on('ice-servers:response', handleIceServers);
+    socket.emit('ice-servers:request');
+
+    // Never let a lost or failed response block the call outright — after a
+    // short grace period, proceed with the STUN-only fallback (createPeer
+    // warns loudly when it has to) rather than waiting forever.
+    const fallbackTimer = setTimeout(() => {
+      if (iceServersReadyRef.current) return;
+      console.warn(
+        '[WebRTC] ICE server list never arrived — proceeding with STUN-only fallback'
+      );
+      iceServersReadyRef.current = true;
+      flushPendingPeer();
+    }, 3000);
+
+    return () => {
+      clearTimeout(fallbackTimer);
+      socket.off('ice-servers:response', handleIceServers);
+    };
+  }, [flushPendingPeer]);
+
   // ─── Socket.io event listeners ──────────────────────────────────────────────
   useEffect(() => {
     if (!roomId) return;
 
     /**
-     * Build the peer now if the local stream is ready, otherwise park the
-     * request until it is (see pendingPeerRequestRef).
+     * Build the peer now if both the local stream and the ICE server list are
+     * ready, otherwise park the request until they are (see
+     * pendingPeerRequestRef / flushPendingPeer).
      */
     const createPeerWhenStreamReady = (partnerId, initiator) => {
       const stream = localStreamRef.current;
 
-      if (!stream) {
-        console.log(
-          '[WebRTC] Partner known but local stream not ready — deferring peer creation'
+      if (!stream || !iceServersReadyRef.current) {
+        debugLog(
+          `[WebRTC] Partner known but not ready yet — deferring peer creation (stream: ${Boolean(
+            stream
+          )}, iceServers: ${iceServersReadyRef.current})`
         );
         pendingPeerRequestRef.current = { partnerId, initiator };
         return;
@@ -328,7 +403,7 @@ export function useWebRTC({ localStream, roomId, isInitiator }) {
      * We create a peer as the initiator, which auto-generates an SDP offer.
      */
     const handleUserJoined = ({ callerId }) => {
-      console.log('[Socket] user-joined → creating peer as initiator');
+      debugLog('[Socket] user-joined → creating peer as initiator');
       createPeerWhenStreamReady(callerId, true);
     };
 
@@ -338,7 +413,7 @@ export function useWebRTC({ localStream, roomId, isInitiator }) {
      * We create a peer as the receiver (not initiator) — waits for an offer.
      */
     const handleReady = ({ initiatorId }) => {
-      console.log('[Socket] ready → creating peer as receiver');
+      debugLog('[Socket] ready → creating peer as receiver');
       createPeerWhenStreamReady(initiatorId, false);
     };
 
@@ -347,7 +422,7 @@ export function useWebRTC({ localStream, roomId, isInitiator }) {
      * We feed it directly into SimplePeer.signal(), which handles the rest.
      */
     const handleReturnSignal = ({ signal, from }) => {
-      console.log(
+      debugLog(
         `[Socket] return-signal from ${from} | type=${signal?.type || 'candidate'}`
       );
 
@@ -371,7 +446,7 @@ export function useWebRTC({ localStream, roomId, isInitiator }) {
      * Clean up the peer connection and update UI.
      */
     const handleUserLeft = ({ socketId }) => {
-      console.log('[Socket] user-left:', socketId);
+      debugLog('[Socket] user-left:', socketId);
       // Drop anything queued for the departed partner so it can't be replayed
       // into the next peer when someone new joins.
       pendingPeerRequestRef.current = null;
@@ -407,17 +482,13 @@ export function useWebRTC({ localStream, roomId, isInitiator }) {
   }, [roomId, isInitiator, createPeer]);
 
   // Build the peer as soon as the local stream lands, if the partner was
-  // already announced while getUserMedia was still in flight.
+  // already announced while getUserMedia was still in flight. No-ops if the
+  // ICE server list is still outstanding — that path fires from its own
+  // handler above.
   useEffect(() => {
     if (!localStream) return;
-
-    const pending = pendingPeerRequestRef.current;
-    if (!pending) return;
-
-    console.log('[WebRTC] Local stream ready — creating deferred peer');
-    pendingPeerRequestRef.current = null;
-    createPeer(pending.partnerId, pending.initiator, localStream);
-  }, [localStream, createPeer]);
+    flushPendingPeer();
+  }, [localStream, flushPendingPeer]);
 
   // ─── Screen share track replacement ────────────────────────────────────────
   /**
@@ -436,7 +507,7 @@ export function useWebRTC({ localStream, roomId, isInitiator }) {
     if (oldVideoTrack && newVideoTrack) {
       try {
         peerRef.current.replaceTrack(oldVideoTrack, newVideoTrack, newStream);
-        console.log('[WebRTC] Video track replaced for screen sharing');
+        debugLog('[WebRTC] Video track replaced for screen sharing');
       } catch (err) {
         console.error('[WebRTC] replaceTrack error:', err);
       }

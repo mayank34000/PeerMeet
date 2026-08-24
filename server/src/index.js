@@ -91,6 +91,28 @@ app.use(
 
 app.use(express.json());
 
+// ─── Production Config Check ────────────────────────────────────────────────────
+// Every one of these degrades silently in code (isConfigured() checks,
+// fallback ICE list, etc.) so the app never crashes without them — good for
+// local dev, but it means a misconfigured production deploy can go live
+// with AI assistance, transcription, or TURN quietly non-functional and no
+// indication anywhere why. This only runs the check (never throws) when
+// NODE_ENV=production, so `npm run dev` is completely unaffected.
+if (process.env.NODE_ENV === 'production') {
+  const REQUIRED_IN_PRODUCTION = ['CLIENT_URL', 'GEMINI_API_KEY', 'DEEPGRAM_API_KEY', 'METERED_API_KEY'];
+  const missing = REQUIRED_IN_PRODUCTION.filter((name) => !process.env[name]);
+  if (missing.length) {
+    console.error(
+      `\n⚠️  [Config] Missing environment variable(s) in production: ${missing.join(', ')}\n` +
+      '   The server will still start, but dependent features will be silently disabled:\n' +
+      '     - CLIENT_URL missing      → CORS falls back to localhost, the real frontend will be blocked\n' +
+      '     - GEMINI_API_KEY missing  → AI interview assistant (questions/evaluation/follow-ups/reports) disabled\n' +
+      '     - DEEPGRAM_API_KEY missing→ live transcription disabled\n' +
+      '     - METERED_API_KEY missing → falls back to static TURN_URLS/TURN_USERNAME/TURN_CREDENTIAL if set, else TURN relay is unavailable\n'
+    );
+  }
+}
+
 // ─── Health Check ──────────────────────────────────────────────────────────────
 app.get('/health', (req, res) => {
   res.json({ status: 'ok', timestamp: new Date().toISOString() });
@@ -107,9 +129,39 @@ const io = new Server(server, {
 // ─── ICE servers (WebRTC NAT traversal) ─────────────────────────────────────────
 // Credentials live only in server env — never shipped in client source, where
 // anyone could extract them from the bundle and exhaust/abuse the TURN quota.
-function buildIceServers() {
-  const servers = [{ urls: 'stun:stun.l.google.com:19302' }];
+//
+// Preferred path: Metered's credential API (METERED_API_KEY) hands back a
+// freshly-issued TURN username/credential per request, so nothing long-lived
+// is stored here. Cached briefly to avoid hammering the API on every join.
+const METERED_CACHE_MS = 6 * 60 * 60 * 1000; // 6h — comfortably inside Metered's issuance window
+let meteredCache = { servers: null, fetchedAt: 0 };
 
+async function fetchMeteredIceServers() {
+  const apiKey = process.env.METERED_API_KEY;
+  if (!apiKey) return null;
+
+  if (meteredCache.servers && Date.now() - meteredCache.fetchedAt < METERED_CACHE_MS) {
+    return meteredCache.servers;
+  }
+
+  const domain = process.env.METERED_DOMAIN || 'mirracle.metered.live';
+  const url = `https://${domain}/api/v1/turn/credentials?apiKey=${encodeURIComponent(apiKey)}`;
+
+  try {
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`Metered API responded ${res.status}`);
+    const servers = await res.json();
+    if (!Array.isArray(servers) || !servers.length) throw new Error('Empty ICE server list');
+    meteredCache = { servers, fetchedAt: Date.now() };
+    return servers;
+  } catch (err) {
+    console.error('[ICE] Failed to fetch TURN credentials from Metered:', err.message);
+    return meteredCache.servers; // serve stale cache over nothing, if we have it
+  }
+}
+
+function buildStaticIceServers() {
+  const servers = [];
   const turnUrls = (process.env.TURN_URLS || '')
     .split(',')
     .map((u) => u.trim())
@@ -121,6 +173,19 @@ function buildIceServers() {
     for (const urls of turnUrls) {
       servers.push({ urls, username: turnUsername, credential: turnCredential });
     }
+  }
+
+  return servers;
+}
+
+async function buildIceServers() {
+  const servers = [{ urls: 'stun:stun.l.google.com:19302' }];
+
+  const meteredServers = await fetchMeteredIceServers();
+  if (meteredServers) {
+    servers.push(...meteredServers);
+  } else {
+    servers.push(...buildStaticIceServers());
   }
 
   return servers;
@@ -144,6 +209,11 @@ function emitToParticipant(roomId, participantId, event, payload) {
 const interviewAssistant = createInterviewAssistant({
   apiKey: process.env.GEMINI_API_KEY,
 });
+console.log(
+  interviewAssistant.isConfigured()
+    ? `[Assistant] Gemini configured | model=${process.env.GEMINI_MODEL || 'gemini-3.6-flash (default)'}`
+    : '[Assistant] GEMINI_API_KEY not set — AI interview assistance is disabled'
+);
 
 // Debounce timers per room so we analyze meaningful chunks, not every word.
 const analysisTimers = new Map();
@@ -504,6 +574,31 @@ const transcriptionManager = createDeepgramTranscriptionManager({
   },
 });
 
+// ─── Lightweight per-socket rate limiting ───────────────────────────────────────
+// Guards the handful of events that trigger an expensive/paid external call
+// (Gemini, Deepgram, Metered) against obvious abuse (a misbehaving or
+// malicious client firing the same event in a tight loop). Thresholds are
+// generous multiples of realistic usage — see call sites — so a normal
+// interview is never affected; this only rejects clearly-abnormal rates.
+// Cleared per-socket on disconnect (see the 'disconnect' handler) so this
+// never grows unbounded across the life of the server.
+const rateLimitState = new Map(); // socket.id -> Map(eventName -> lastCallTimestamp)
+
+function isRateLimited(socket, eventName, minIntervalMs) {
+  let events = rateLimitState.get(socket.id);
+  if (!events) {
+    events = new Map();
+    rateLimitState.set(socket.id, events);
+  }
+
+  const now = Date.now();
+  const last = events.get(eventName) || 0;
+  if (now - last < minIntervalMs) return true;
+
+  events.set(eventName, now);
+  return false;
+}
+
 // ─── Socket.io Signaling Logic ────────────────────────────────────────────────
 io.on('connection', (socket) => {
   console.log(`[Socket] Connected: ${socket.id}`);
@@ -513,8 +608,11 @@ io.on('connection', (socket) => {
    * Deliver the current STUN/TURN server list over the authenticated socket
    * connection instead of hardcoding credentials in client source.
    */
-  socket.on('ice-servers:request', () => {
-    socket.emit('ice-servers:response', { iceServers: buildIceServers() });
+  socket.on('ice-servers:request', async () => {
+    // 2s floor: one legitimate request per call join, plus the client's own
+    // 3s no-response fallback — never hit in normal use.
+    if (isRateLimited(socket, 'ice-servers:request', 2000)) return;
+    socket.emit('ice-servers:response', { iceServers: await buildIceServers() });
   });
 
   /**
@@ -661,6 +759,10 @@ io.on('connection', (socket) => {
       return;
     }
 
+    // 1s floor: a real client starts this once per mic-enable/reconnect —
+    // guards against a client opening a flood of Deepgram connections.
+    if (isRateLimited(socket, 'transcription:start', 1000)) return;
+
     const started = transcriptionManager.start({
       socketId: socket.id,
       roomId,
@@ -678,6 +780,9 @@ io.on('connection', (socket) => {
    * Audio chunks are never broadcast to other participants.
    */
   socket.on('transcription:audio', (audioChunk) => {
+    // 50ms floor (20/s cap): the real recorder emits one chunk every 250ms
+    // (4/s) — 5x headroom over normal use, only rejects a flood.
+    if (isRateLimited(socket, 'transcription:audio', 50)) return;
     transcriptionManager.sendAudio(socket.id, audioChunk);
   });
 
@@ -697,6 +802,7 @@ io.on('connection', (socket) => {
     if (!roomId || !socket.rooms.has(roomId)) return;
     const myParticipantId = getParticipantIdForSocket(roomId, socket.id);
     if (!myParticipantId) return;
+    if (isRateLimited(socket, 'interview:configure', 1000)) return;
 
     // Don't allow reconfiguring once the interview has started.
     const existing = getInterview(roomId);
@@ -740,6 +846,7 @@ io.on('connection', (socket) => {
     if (!roomId || !socket.rooms.has(roomId)) return;
     const myParticipantId = getParticipantIdForSocket(roomId, socket.id);
     if (!myParticipantId) return;
+    if (isRateLimited(socket, 'interview:start', 2000)) return;
 
     const existing = getInterview(roomId);
     // Only the meeting host (whoever submitted setup) may start the
@@ -831,6 +938,7 @@ io.on('connection', (socket) => {
     if (!roomId || !socket.rooms.has(roomId)) return;
     const myParticipantId = getParticipantIdForSocket(roomId, socket.id);
     if (!myParticipantId) return;
+    if (isRateLimited(socket, 'interview:switch-roles', 3000)) return;
 
     const interview = getInterview(roomId);
     if (!interview || !interview.started) return;
@@ -897,6 +1005,7 @@ io.on('connection', (socket) => {
     if (!roomId || !socket.rooms.has(roomId)) return;
     const myParticipantId = getParticipantIdForSocket(roomId, socket.id);
     if (!myParticipantId) return;
+    if (isRateLimited(socket, 'interview:end', 3000)) return;
 
     const interview = getInterview(roomId);
     // Only the current interviewer may end the interview.
@@ -912,6 +1021,7 @@ io.on('connection', (socket) => {
   socket.on('disconnect', (reason) => {
     console.log(`[Socket] Disconnected: ${socket.id} | reason=${reason}`);
 
+    rateLimitState.delete(socket.id);
     transcriptionManager.stop(socket.id);
 
     // leaveRoom() marks this participant's slot as disconnected but keeps
@@ -950,10 +1060,61 @@ io.on('connection', (socket) => {
 });
 
 // ─── Start Server ──────────────────────────────────────────────────────────────
-const PORT = process.env.PORT || 5000;
+const PORT = process.env.PORT || 5001;
 
 server.listen(PORT, () => {
   console.log(`\n🚀 Signaling server running on port ${PORT}`);
   console.log(`   Health check: http://localhost:${PORT}/health`);
   console.log(`   Accepting clients from: ${CLIENT_URL}\n`);
 });
+
+// ─── Graceful Shutdown ───────────────────────────────────────────────────────
+// Most deploy platforms (Render, Railway, Fly, Docker, etc.) send SIGTERM on
+// every redeploy/scale-down/restart. Without a handler, in-flight Gemini
+// calls, Deepgram connections, and Socket.IO sessions are hard-killed
+// mid-request instead of draining. This closes things in order and exits —
+// deliberately simple (no request-draining infrastructure): clients already
+// reconnect on their own (see socket.js's reconnection config), so a clean,
+// prompt close is enough here.
+let shuttingDown = false;
+function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`\n[Shutdown] ${signal} received — closing server...`);
+
+  // Stop all room-scoped timers so nothing fires against a closing server.
+  for (const timer of durationTimers.values()) clearTimeout(timer);
+  durationTimers.clear();
+  for (const timer of analysisTimers.values()) clearTimeout(timer);
+  analysisTimers.clear();
+
+  // Close every open Deepgram connection.
+  for (const [, connectedSocket] of io.sockets.sockets) {
+    transcriptionManager.stop(connectedSocket.id);
+  }
+
+  // Stop accepting new Socket.IO connections and disconnect existing ones
+  // (does NOT close the underlying HTTP server — it was passed in, not
+  // created by Socket.IO — so server.close() below is still required).
+  io.close();
+
+  // Stop accepting new HTTP connections; exit once existing ones drain.
+  server.close((err) => {
+    if (err) {
+      console.error('[Shutdown] Error while closing server:', err.message);
+      process.exit(1);
+    }
+    console.log('[Shutdown] Closed cleanly.');
+    process.exit(0);
+  });
+
+  // Safety net: force-exit if something hangs, instead of leaving the
+  // process stuck forever past the platform's own kill timeout.
+  setTimeout(() => {
+    console.error('[Shutdown] Forced exit after timeout.');
+    process.exit(1);
+  }, 10_000).unref();
+}
+
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));

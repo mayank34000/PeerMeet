@@ -34,6 +34,7 @@ import InterviewReport from '../components/InterviewReport.jsx';
 import socket from '../socket.js';
 import { MdSignalWifiOff } from 'react-icons/md';
 import { HiSignal, HiSignalSlash } from 'react-icons/hi2';
+import { debugLog } from '../utils/debugLog.js';
 
 // ── Connection status badge ────────────────────────────────────────────────────
 function StatusBadge({ status }) {
@@ -294,14 +295,14 @@ function MeetingRoom() {
     if (!localStream || hasJoinedRef.current) return;
 
     hasJoinedRef.current = true;
-    console.log('[MeetingRoom] Emitting join-room:', roomId, 'participantId:', participantId);
+    debugLog('[MeetingRoom] Emitting join-room:', roomId, 'participantId:', participantId);
     socket.emit('join-room', { roomId, participantId });
   }, [localStream, roomId, participantId]);
 
   // ── Socket event listeners for room state ─────────────────────────────────
   useEffect(() => {
     const handleRoomCreated = ({ roomId: id }) => {
-      console.log('[MeetingRoom] Room created:', id);
+      debugLog('[MeetingRoom] Room created:', id);
       setCanTranscribe(true);
     };
 
@@ -344,7 +345,7 @@ function MeetingRoom() {
       // truly fresh room (or one both participants fully abandoned) —
       // create it. Otherwise it's a genuinely bad/expired room ID.
       if (isInitiator) {
-        console.log('[MeetingRoom] Room not found — creating fresh as initiator');
+        debugLog('[MeetingRoom] Room not found — creating fresh as initiator');
         socket.emit('create-room', { roomId, participantId });
         return;
       }
@@ -356,7 +357,7 @@ function MeetingRoom() {
     const handleRoomExists = () => {
       // Lost a create-vs-join race (e.g. duplicate tab) — the room exists
       // now, so join it instead.
-      console.log('[MeetingRoom] Room already exists — joining instead');
+      debugLog('[MeetingRoom] Room already exists — joining instead');
       socket.emit('join-room', { roomId, participantId });
     };
 
@@ -467,7 +468,7 @@ function MeetingRoom() {
         return;
       }
 
-      console.log('[MeetingRoom] Socket reconnected — rejoining room:', roomId);
+      debugLog('[MeetingRoom] Socket reconnected — rejoining room:', roomId);
       destroyPeer();
       setRemoteJoined(false);
       // Our stable participantId lets the server recognize this as a

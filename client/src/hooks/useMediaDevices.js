@@ -25,6 +25,7 @@
  */
 
 import { useState, useEffect, useCallback, useRef } from 'react';
+import { debugLog } from '../utils/debugLog.js';
 
 /**
  * Translate MediaDevices error names to user-friendly messages.
@@ -105,7 +106,7 @@ export function useMediaDevices() {
         return;
       }
 
-      console.log(
+      debugLog(
         '[Media] ✔ getUserMedia success | video:',
         mediaStream.getVideoTracks().length,
         '| audio:',

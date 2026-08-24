@@ -11,6 +11,7 @@ import Home from './pages/Home.jsx';
 import MeetingRoom from './pages/MeetingRoom.jsx';
 import { ToastProvider } from './context/ToastContext.jsx';
 import Toast from './components/Toast.jsx';
+import ErrorBoundary from './components/ErrorBoundary.jsx';
 
 function App() {
   return (
@@ -19,12 +20,14 @@ function App() {
         {/* Mesh gradient background layer */}
         <div className="mesh-bg" aria-hidden="true" />
 
-        <Routes>
-          <Route path="/" element={<Home />} />
-          <Route path="/room/:roomId" element={<MeetingRoom />} />
-          {/* Catch-all redirect */}
-          <Route path="*" element={<Navigate to="/" replace />} />
-        </Routes>
+        <ErrorBoundary>
+          <Routes>
+            <Route path="/" element={<Home />} />
+            <Route path="/room/:roomId" element={<MeetingRoom />} />
+            {/* Catch-all redirect */}
+            <Route path="*" element={<Navigate to="/" replace />} />
+          </Routes>
+        </ErrorBoundary>
 
         {/* Global toast notifications */}
         <Toast />

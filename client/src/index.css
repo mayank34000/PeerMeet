@@ -1,5 +1,6 @@
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&display=swap');
-
+/* Inter font is loaded via the non-blocking <link rel="stylesheet"> in
+   index.html (with preconnect) — do not also @import it here, which would
+   be a second, render-blocking fetch of the exact same font. */
 @tailwind base;
 @tailwind components;
 @tailwind utilities;

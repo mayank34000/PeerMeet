@@ -12,6 +12,7 @@
  */
 
 import { io } from 'socket.io-client';
+import { debugLog } from './utils/debugLog.js';
 
 const SERVER_URL = import.meta.env.VITE_SERVER_URL || 'http://localhost:5001';
 
@@ -25,11 +26,11 @@ const socket = io(SERVER_URL, {
 });
 
 socket.on('connect', () => {
-  console.log('[Socket] Connected to signaling server:', socket.id);
+  debugLog('[Socket] Connected to signaling server:', socket.id);
 });
 
 socket.on('disconnect', (reason) => {
-  console.log('[Socket] Disconnected from signaling server:', reason);
+  debugLog('[Socket] Disconnected from signaling server:', reason);
 });
 
 socket.on('connect_error', (error) => {

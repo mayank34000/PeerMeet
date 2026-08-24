@@ -19,7 +19,12 @@
 
 const { GoogleGenAI } = require('@google/genai');
 
-const MODEL = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
+// Default MUST be a currently-serving model. gemini-2.5-flash (the old
+// default) was retired by Google ("no longer available to new users") and
+// 404s on every call — silently disabling all AI assistance with no
+// operator-visible error. gemini-3.6-flash is confirmed working; keep this
+// in sync with the recommendation in server/.env.example.
+const MODEL = process.env.GEMINI_MODEL || 'gemini-3.6-flash';
 const MAX_TOKENS = 1024;
 // Every Gemini call MUST be bounded — the SDK issues a plain HTTP request
 // with no default timeout, and every caller in this file `await`s it
